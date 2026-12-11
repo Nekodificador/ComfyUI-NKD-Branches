@@ -1,0 +1,18 @@
+[build-system]
+requires = ["flit_core>=3.2,<4"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "comfyui-nkd-branches"
+version = "0.1.0"
+description = "Branchable generation history per workflow: every run is kept with its settings, seed and preview, and any result can be continued in a new tab."
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Nekodificador/ComfyUI-NKD-Branches"
+
+[tool.comfy]
+PublisherId = "nekodificador"
+DisplayName = "NKD Branches"

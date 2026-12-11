@@ -1,0 +1,228 @@
+// node --test tests/
+import test from "node:test";
+import assert from "node:assert/strict";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, lanes, validateTree, migrateV1, findResult, numberVersions, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween } from "../js/lib/core.js";
+
+const prompt = (text, seed, cfg = 3.5) => ({
+  3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
+  6: { class_type: "CLIPTextEncode", inputs: { text, clip: ["1", 1] }, _meta: { title: "Positive" } },
+});
+const wf = { nodes: [] };
+
+test("configKey ignores seeds and _meta only", () => {
+  assert.equal(configKey(prompt("a, b", 1)), configKey(prompt("a, b", 2)));
+  assert.notEqual(configKey(prompt("a, b", 1)), configKey(prompt("a, c", 1)));
+  assert.notEqual(configKey(prompt("a", 1, 3.5)), configKey(prompt("a", 1, 4)));
+});
+
+test("seeds lists numeric seed inputs", () => {
+  assert.deepEqual(seeds(prompt("x", 42)), [{ id: "3", key: "seed", value: 42 }]);
+});
+
+test("phraseDiff and wordDiff", () => {
+  assert.deepEqual(phraseDiff("portrait, soft light, 85mm", "portrait, rim light, 85mm"), { del: ["soft light"], ins: ["rim light"] });
+  const d = wordDiff("a soft light", "a hard light");
+  assert.deepEqual(d.filter((x) => x.t !== "=").map((x) => x.t + x.s), ["-soft", "+hard"]);
+});
+
+test("differences skips seeds and links, diffs text by phrase", () => {
+  const ch = differences(prompt("a, b", 1), prompt("a, c", 9, 4));
+  assert.deepEqual(ch.map((c) => c.key).sort(), ["cfg", "text"]);
+  assert.deepEqual(ch.find((c) => c.key === "text").ins, ["c"]);
+});
+
+test("automatic mode: same settings group, changes branch", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: wf });
+  const b = placeRun(t, { from: a.result.id, mode: "automatic", prompt: prompt("a", 2), workflow: wf });
+  assert.equal(b.version, a.version);
+  assert.equal(b.result.prompt, undefined);
+  const c = placeRun(t, { from: b.result.id, mode: "automatic", prompt: prompt("a, rim", 3), workflow: wf });
+  assert.notEqual(c.version, a.version);
+  assert.equal(c.version.parent, a.version.id);
+  // Going back to the first result and changing something else makes a sibling branch.
+  const d = placeRun(t, { from: a.result.id, mode: "automatic", prompt: prompt("a, warm", 4), workflow: wf });
+  assert.equal(d.version.parent, a.version.id);
+  const { lane } = lanes(t.versions);
+  assert.equal(lane.get(c.version.id), lane.get(a.version.id));
+  assert.notEqual(lane.get(d.version.id), lane.get(a.version.id));
+});
+
+test("checkpoint mode collects runs until closed", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "checkpoints", prompt: prompt("a", 1), workflow: wf });
+  const b = placeRun(t, { from: a.result.id, mode: "checkpoints", prompt: prompt("a, b", 2), workflow: wf });
+  assert.equal(b.version, a.version);
+  assert.equal(t.open, a.version.id);
+  assert.ok(b.result.prompt, "a run with different settings keeps its own prompt");
+  t.open = null;
+  const c = placeRun(t, { from: b.result.id, mode: "checkpoints", prompt: prompt("a, b", 3), workflow: wf });
+  assert.equal(c.version.parent, a.version.id);
+  assert.equal(findResult(t, c.result.id).version, c.version);
+});
+
+test("validateTree rejects broken trees", () => {
+  const t = newTree();
+  placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: wf });
+  assert.equal(validateTree(t), t);
+  t.versions[0].parent = "missing";
+  assert.throws(() => validateTree(t));
+});
+
+test("migrateV1 groups runs and keeps previews", () => {
+  const old = {
+    schema: 1, name: "old", nodes: [
+      { id: "r1", parent: null, name: "Version 1", workflow: wf, prompt: prompt("a", 1), images: [{ filename: "x.png", preview: "data:image/jpeg;base64,AAAA" }], status: "complete" },
+      { id: "r2", parent: "r1", groupId: "r1", name: "Version 1", workflow: wf, prompt: prompt("a", 2), images: [], status: "complete" },
+      { id: "r3", parent: "r2", name: "Version 2", workflow: wf, prompt: prompt("a, b", 3), images: [], status: "running" },
+    ],
+  };
+  const { tree, thumbs } = migrateV1(old);
+  assert.equal(tree.versions.length, 2);
+  assert.equal(tree.versions[0].results.length, 2);
+  assert.equal(tree.versions[1].parent, tree.versions[0].id);
+  assert.equal(tree.versions[1].results[0].status, "unknown");
+  assert.equal(thumbs.length, 1);
+});
+
+test("checkpoint mode: continuing from another result opens a new checkpoint under it", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "checkpoints", prompt: prompt("a", 1), workflow: wf });
+  t.open = null; // saved
+  const b = placeRun(t, { from: a.result.id, mode: "checkpoints", prompt: prompt("b", 2), workflow: wf });
+  assert.equal(t.open, b.version.id);
+  const c = placeRun(t, { from: a.result.id, mode: "checkpoints", prompt: prompt("c", 3), workflow: wf });
+  assert.notEqual(c.version, b.version);
+  assert.equal(c.version.parent, a.version.id);
+  assert.equal(t.open, c.version.id);
+});
+
+test("differences reports JSON widgets as edited, not as phrases", () => {
+  const a = prompt("x", 1), b = prompt("x", 1);
+  a[9] = { class_type: "Picker", inputs: { picks: '{"picks":[]}' } };
+  b[9] = { class_type: "Picker", inputs: { picks: '{"picks":[{"x":0.7}]}' } };
+  assert.deepEqual(differences(a, b).map((c) => c.what), ["edited"]);
+});
+
+const withNodes = (...types) => ({ nodes: types.map((type, i) => ({ id: i + 1, type, widgets_values: [] })) });
+
+test("adding nodes branches once, before any run; the run joins that version", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes("KSampler") });
+  const mk = (...types) => noteStructure(t, { from: a.result.id, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes(...types) });
+  const one = mk("KSampler", "VAEDecode");
+  assert.ok(one.created);
+  const two = mk("KSampler", "VAEDecode", "SaveImage"); // more nodes before generating: same change
+  assert.equal(two.version, one.version);
+  assert.equal(t.versions.length, 2);
+  assert.deepEqual(two.version.changes.map((c) => c.what), ["added", "added"]);
+  const run = placeRun(t, { from: a.result.id, mode: "automatic", prompt: prompt("a", 2), workflow: withNodes("KSampler", "VAEDecode", "SaveImage") });
+  assert.equal(run.version, one.version);
+  assert.equal(t.pending, null);
+  assert.equal(t.versions.length, 2);
+});
+
+test("undoing the node change removes the pending branch; notes and reroutes do not count", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes("KSampler") });
+  const args = (...types) => ({ from: a.result.id, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes(...types) });
+  assert.equal(noteStructure(t, args("KSampler", "Note", "Reroute")), null);
+  noteStructure(t, args("KSampler", "VAEDecode"));
+  assert.ok(noteStructure(t, args("KSampler")).removed);
+  assert.equal(t.versions.length, 1);
+});
+
+test("a node change with the same prompt still branches on the next run", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes("KSampler") });
+  const b = placeRun(t, { from: a.result.id, mode: "automatic", prompt: prompt("a", 2), workflow: withNodes("KSampler", "PreviewImage") });
+  assert.notEqual(b.version, a.version);
+});
+
+test("checkpoint mode: a node change closes the open checkpoint", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "checkpoints", prompt: prompt("a", 1), workflow: withNodes("KSampler") });
+  const s = noteStructure(t, { from: a.result.id, mode: "checkpoints", prompt: prompt("a", 1), workflow: withNodes("KSampler", "VAEDecode") });
+  assert.equal(t.open, s.version.id);
+  const b = placeRun(t, { from: a.result.id, mode: "checkpoints", prompt: prompt("a", 2), workflow: withNodes("KSampler", "VAEDecode") });
+  assert.equal(b.version, s.version);
+  const c = placeRun(t, { from: b.result.id, mode: "checkpoints", prompt: prompt("a, x", 3), workflow: withNodes("KSampler", "VAEDecode") });
+  assert.equal(c.version, s.version);
+});
+
+test("workflowKey ignores layout, sees values and wiring", () => {
+  const w = (value, x) => ({ nodes: [{ id: 1, type: "A", pos: [x, 0], widgets_values: [value], inputs: [{ link: 3 }] }], links: [[3, 1, 0, 1, 0, "X"]] });
+  assert.equal(workflowKey(w("a", 0)), workflowKey(w("a", 500)));
+  assert.notEqual(workflowKey(w("a", 0)), workflowKey(w("b", 0)));
+});
+
+test("external versions hang off the latest version and resume from a run", () => {
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes("KSampler") });
+  const e = addExternal(t, { from: a.result.id, prompt: prompt("a, rim", 1), workflow: withNodes("KSampler"), file: "workflows/x (propuesta).json", proposal: true });
+  assert.equal(e.parent, a.version.id);
+  assert.equal(e.name, "Proposal: x (propuesta)");
+  assert.deepEqual(e.changes.map((c) => c.key), ["text"]);
+  validateTree(t);
+  const r = placeRun(t, { from: e.id, mode: "automatic", prompt: prompt("a, rim", 2), workflow: withNodes("KSampler") });
+  assert.equal(r.version, e);
+});
+
+test("mergeVersions folds a chain into one checkpoint and keeps every result", () => {
+  const t = newTree();
+  const mk = (from, text) => placeRun(t, { from, mode: "automatic", prompt: prompt(text, 1), workflow: wf });
+  const a = mk(null, "a"), b = mk(a.result.id, "b"), c = mk(b.result.id, "c"), d = mk(c.result.id, "d");
+  const side = mk(b.result.id, "side"); // branch leaving the middle of the chain
+  assert.deepEqual(chainBetween(t, c.version.id, a.version.id), [a.version.id, c.version.id]);
+  assert.equal(chainBetween(t, d.version.id, side.version.id), null);
+  const merged = mergeVersions(t, a.version.id, c.version.id);
+  assert.equal(merged, c.version);
+  assert.equal(merged.parent, null);
+  assert.equal(merged.results.length, 3);
+  assert.equal(merged.results.filter((r) => r.prompt).length, 2); // a and b keep their own settings
+  assert.equal(t.versions.length, 3);
+  assert.equal(side.version.parent, merged.id);
+  assert.equal(d.version.parent, merged.id);
+  validateTree(t);
+  assert.throws(() => mergeVersions(t, d.version.id, side.version.id));
+});
+
+test("workflowKey treats empty widget values as missing and sees named values", () => {
+  const bare = { nodes: [{ id: 1, type: "P", inputs: [{ link: 1 }] }] };
+  const empty = { nodes: [{ id: 1, type: "P", widgets_values: [], widgets_values_named: {}, inputs: [{ link: 1 }] }] };
+  assert.equal(workflowKey(bare), workflowKey(empty));
+  const named = { nodes: [{ id: 1, type: "P", widgets_values_named: { text: "x" }, inputs: [{ link: 1 }] }] };
+  assert.notEqual(workflowKey(bare), workflowKey(named));
+});
+
+test("versions are numbered branch.point; a fork starts a new branch", () => {
+  const t = newTree();
+  const mk = (from, text) => placeRun(t, { from, mode: "automatic", prompt: prompt(text, 1), workflow: wf });
+  const a = mk(null, "a"), b = mk(a.result.id, "b"), c = mk(b.result.id, "c");
+  assert.deepEqual([a, b, c].map((x) => x.version.no), ["1.01", "1.02", "1.03"]);
+  const fork = mk(a.result.id, "fork");      // a already has a child: new branch
+  assert.equal(fork.version.no, "2.01");
+  assert.equal(mk(fork.result.id, "fork 2").version.no, "2.02");
+  assert.equal(mk(c.result.id, "d").version.no, "1.04");
+});
+
+test("merging keeps the last number and names the range; names never renumber", () => {
+  const t = newTree();
+  const mk = (from, text) => placeRun(t, { from, mode: "automatic", prompt: prompt(text, 1), workflow: wf });
+  const a = mk(null, "a"), b = mk(a.result.id, "b"), c = mk(b.result.id, "c");
+  const merged = mergeVersions(t, a.version.id, c.version.id);
+  assert.equal(merged.no, "1.03");
+  assert.equal(merged.name, "Merged 1.01 to 1.03");
+  assert.equal(label(merged), "1.03 Merged 1.01 to 1.03");
+  assert.equal(mk(merged.results.at(-1).id, "next").version.no, "1.04");
+});
+
+test("old trees get numbers and lose generic names, keeping names the user typed", () => {
+  const t = newTree();
+  const v = (id, parent, created, name) => ({ id, parent, created, name, favorite: false, key: id, prompt: prompt(id, 1), workflow: wf, results: [], changes: [] });
+  t.versions.push(v("r", null, 1, "Version 1"), v("a", "r", 2, "Checkpoint 2"), v("b", "r", 3, "Hero shot"), v("c", "a", 4, "Version 4"));
+  numberVersions(t);
+  assert.deepEqual(t.versions.map((x) => x.no), ["1.01", "1.02", "2.01", "1.03"]);
+  assert.deepEqual(t.versions.map((x) => x.name), ["", "", "Hero shot", ""]);
+  assert.equal(numberVersions(t).versions[2].no, "2.01"); // idempotent
+});
