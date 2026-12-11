@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -223,9 +223,9 @@ test("points join main; going on from a point that has a child opens a branch", 
   assert.deepEqual([a, b, c].map((x) => x.version.no), ["main 1", "main 2", "main 3"]);
   assert.equal(t.main, c.version.id);
   const f = mk(t, a.result.id, "fork");                   // a already has a child
-  assert.equal(f.version.no, "branch-1 1");
+  assert.equal(f.version.no, "from-main-1 1");              // named after where it started
   assert.equal(t.main, c.version.id);                      // main did not move
-  assert.equal(mk(t, f.result.id, "fork 2").version.no, "branch-1 2");
+  assert.equal(mk(t, f.result.id, "fork 2").version.no, "from-main-1 2");
   assert.equal(mk(t, c.result.id, "d").version.no, "main 4");
 });
 
@@ -278,7 +278,7 @@ test("trees from before named branches: main is the line to where the canvas is"
   t.cursor = "c";
   validateTree(t);
   assert.equal(t.model, 2);
-  assert.deepEqual(t.versions.map((x) => x.no), ["main 1", "main 2", "branch-2 1", "main 3"]);
+  assert.deepEqual(t.versions.map((x) => x.no), ["main 1", "main 2", "old-1 1", "main 3"]);
   assert.deepEqual(t.versions.map((x) => x.name), ["", "", "Hero shot", ""]);
   assert.equal(t.main, "c");
   assert.equal(t.branches[t.versions[2].branch].state, "archived");
@@ -363,5 +363,30 @@ test("addAgent keeps an agent's change as a version with its reason and diff", (
   assert.equal(t.main, v.id);                                           // the canvas goes on from it, on main
   assert.equal(addAgent(t, { from: v.id, prompt: prompt("x", 1), workflow: wf, reason: "y".repeat(100) }).name.length, 7 + 60);
   validateTree(t);
+});
+
+test("branches are named after what started them", () => {
+  const t = newTree();
+  const a = mk(t, null, "a"), b = mk(t, a.result.id, "b");
+  const f1 = mk(t, a.result.id, "fork one"), f2 = mk(t, a.result.id, "fork two");        // two forks from the same point
+  assert.deepEqual([f1, f2].map((x) => x.version.no), ["from-main-1 1", "from-main-1-2 1"]);
+  assert.equal(suggestBranchName(t, b.version), "from-main-2");
+  const ag = addAgent(t, { from: f1.result.id, prompt: prompt("agent", 1), workflow: wf, reason: "Add two reference images!" });
+  assert.equal(ag.no, "add-two-reference-images 1");                                 // an agent away from main's head: its own line
+  assert.equal(addAgent(t, { from: b.result.id, prompt: prompt("agent 2", 1), workflow: wf, reason: "Tidy" }).no, "main 3");  // at main's head: main
+});
+
+test("branches an earlier version called branch-N become old-N by age, once", () => {
+  const t = newTree();
+  const a = mk(t, null, "a"), b = mk(t, a.result.id, "b"), f = mk(t, a.result.id, "x"), g = mk(t, a.result.id, "y");   // f and g fork from a
+  t.branches[f.version.branch].name = "branch-12"; t.branches[g.version.branch].name = "branch-7";
+  for (const v of t.versions) v.no = `${t.branches[v.branch].name} ${v.n}`;
+  delete t.namesV;
+  validateTree(t);
+  assert.deepEqual([f.version.no, g.version.no], ["old-1 1", "old-2 1"]);              // oldest first, whatever the old number
+  t.branches[f.version.branch].name = "my-name";                                        // renamed by the user afterwards
+  validateTree(t);
+  assert.equal(f.version.no, "old-1 1");                                                 // not touched again
+  assert.equal(t.branches[f.version.branch].name, "my-name");
 });
 

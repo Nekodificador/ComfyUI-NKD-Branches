@@ -85,7 +85,7 @@ export function differences(before = {}, after = {}) {
 
 // `model` 2: branches have names and `main` points at the version the workflow is currently "really" at.
 export function newTree(name = "Untitled tree") {
-  return { schema: SCHEMA, model: 2, id: uid(), name, created: Date.now(), open: null, versions: [], branches: { 1: { id: 1, name: "main", state: "open" } }, mainBranch: 1, main: null, nextBranch: null };
+  return { schema: SCHEMA, model: 2, namesV: 2, id: uid(), name, created: Date.now(), open: null, versions: [], branches: { 1: { id: 1, name: "main", state: "open" } }, mainBranch: 1, main: null, nextBranch: null };
 }
 
 export const findVersion = (tree, id) => tree.versions.find((v) => v.id === id);
@@ -183,9 +183,13 @@ export const lineage = (tree) => (tree.main ? ancestors(tree, tree.main) : new S
 const uniqueName = (tree, base) => {
   const taken = new Set(Object.values(tree.branches).map((b) => b.name));
   let name = base, k = 2;
-  while (taken.has(name)) name = `${base} ${k++}`;
+  while (taken.has(name)) name = `${base}-${k++}`;
   return name;
 };
+
+// A branch is named after what started it: the reason an agent gave, or the point it started from.
+const slug = (text, n = 28) => String(text).normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, n).replace(/-+$/, "");
+export const suggestBranchName = (tree, parent, reason) => uniqueName(tree, (reason && slug(reason)) || `from-${slug(parent?.no || "main")}`);
 
 function addBranch(tree, name, extra = {}) {
   const id = Math.max(0, ...Object.keys(tree.branches).map(Number)) + 1;
@@ -194,12 +198,13 @@ function addBranch(tree, name, extra = {}) {
 
 // Which branch a new version joins. Going on from main's head stays on main. Going on from the end of a branch
 // stays on that branch. Going on from a point that already has a child, or after Start branch, opens another.
-function branchFor(tree, parent) {
+function branchFor(tree, parent, hint) {
   const next = tree.nextBranch && tree.branches[tree.nextBranch];
   if (next && next.base === (parent?.id ?? null)) { tree.nextBranch = null; return next.id; }
   if (!parent || tree.main === parent.id) return tree.mainBranch;
-  if (!tree.versions.some((v) => v.parent === parent.id)) return parent.branch;
-  return addBranch(tree, `branch-${Object.keys(tree.branches).length}`).id;
+  // `fork`: an agent's change opens its own line unless the canvas is at main's head.
+  if (hint?.fork || tree.versions.some((v) => v.parent === parent.id)) return addBranch(tree, suggestBranchName(tree, parent, hint?.reason)).id;
+  return parent.branch;
 }
 
 // Branches that have points, newest activity first. `off` counts the points main does not carry.
@@ -223,7 +228,7 @@ export function renameBranch(tree, id, name) {
 
 // Start branch: the next point made from `base` goes into a new branch with this name.
 export function startBranch(tree, base, name) {
-  const b = addBranch(tree, name?.trim() || `branch-${Object.keys(tree.branches).length}`, { base: base.id });
+  const b = addBranch(tree, name?.trim() || suggestBranchName(tree, base), { base: base.id });
   tree.nextBranch = b.id;
   return b;
 }
@@ -338,16 +343,17 @@ export function forkTree(tree, version, name) {
 export function migrateBranches(tree, names) {
   if (tree.model === 2) return tree;
   const vs = tree.versions;
-  tree.model = 2; tree.branches = { 1: { id: 1, name: "main", state: "open" } }; tree.mainBranch = 1; tree.nextBranch = null; tree.main = null;
+  tree.model = 2; tree.namesV = 2; tree.branches = { 1: { id: 1, name: "main", state: "open" } }; tree.mainBranch = 1; tree.nextBranch = null; tree.main = null;
   if (!vs.length) return tree;
   const cur = tree.cursor && (findVersion(tree, tree.cursor) || findResult(tree, tree.cursor)?.version);
   const head = cur || vs.reduce((a, b) => (b.created >= a.created ? b : a)), line = ancestors(tree, head.id);
   tree.main = head.id;
   const ids = new Map(), count = {};
+  let olds = 0;
   for (const v of [...vs].sort((a, b) => a.created - b.created)) {
     if (line.has(v.id)) v.branch = 1;
     else {
-      if (!ids.has(v.branch)) { const b = addBranch(tree, names?.get(v.branch) || `branch-${v.branch}`, { state: "archived" }); ids.set(v.branch, b.id); }
+      if (!ids.has(v.branch)) { const b = addBranch(tree, names?.get(v.branch) || `old-${++olds}`, { state: "archived" }); ids.set(v.branch, b.id); }
       v.branch = ids.get(v.branch);
     }
     v.n = count[v.branch] = (count[v.branch] || 0) + 1;
@@ -367,8 +373,8 @@ export function summarizeChanges(changes) {
   return out;
 }
 
-function newVersion(tree, parent, parentResult, { prompt, workflow, name = "", now, extra }) {
-  const branch = branchFor(tree, parent), b = tree.branches[branch];
+function newVersion(tree, parent, parentResult, { prompt, workflow, name = "", now, extra, hint }) {
+  const branch = branchFor(tree, parent, hint), b = tree.branches[branch];
   const n = 1 + Math.max(0, ...tree.versions.filter((v) => v.branch === branch).map((v) => v.n));
   b.state = "open";
   const version = {
@@ -424,7 +430,7 @@ export function addSnapshot(tree, { from, prompt, workflow, name, now = Date.now
 export function addAgent(tree, { from, prompt, workflow, reason, now = Date.now() }) {
   const base = origin(tree, from) || (tree.versions.length ? { version: tree.versions.at(-1), result: null } : null);
   const why = (reason || "").trim();
-  return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name: `Agent${why ? `: ${why.length > 60 ? `${why.slice(0, 59)}…` : why}` : ""}`, extra: { agent: true, reason: why } });
+  return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name: `Agent${why ? `: ${why.length > 60 ? `${why.slice(0, 59)}…` : why}` : ""}`, extra: { agent: true, reason: why }, hint: { fork: true, reason: why } });
 }
 
 // A workflow file changed on disk (an agent, another editor, a proposal copy): keep it as a version.
@@ -514,6 +520,18 @@ export function lanes(tree) {
   return { lane, count: Math.max(0, ...lane.values()) + 1 };
 }
 
+// Trees migrated by an earlier version have branches called branch-12 after an old numbering. Call them old-1,
+// old-2... by age, once.
+function tidyNames(tree) {
+  const first = (b) => Math.min(Infinity, ...tree.versions.filter((v) => v.branch === b.id).map((v) => v.created));
+  const old = Object.values(tree.branches).filter((b) => /^branch-\d+$/.test(b.name)).sort((a, b) => first(a) - first(b));
+  old.forEach((b, i) => {
+    b.name = uniqueName(tree, `old-${i + 1}`);
+    for (const v of tree.versions) if (v.branch === b.id) v.no = `${b.name} ${v.n}`;
+  });
+  tree.namesV = 2;
+}
+
 export function validateTree(t) {
   if (t?.schema !== SCHEMA || typeof t.id !== "string" || typeof t.name !== "string" || !Array.isArray(t.versions)) throw Error("Not an NKD Branches tree.");
   const seen = new Set();
@@ -525,6 +543,7 @@ export function validateTree(t) {
   if (t.open && !seen.has(t.open)) t.open = null;
   if (t.pending && !seen.has(t.pending)) t.pending = null;
   if (t.model !== 2) { numberVersions(t); migrateBranches(t); }
+  if (t.namesV !== 2) tidyNames(t);
   pruneBranches(t);
   return t;
 }
