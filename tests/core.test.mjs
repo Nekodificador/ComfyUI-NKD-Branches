@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, lanes, validateTree, migrateV1, findResult, numberVersions, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, lanes, activeBranches, validateTree, migrateV1, findResult, summarizeChanges, numberVersions, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -43,9 +43,8 @@ test("automatic mode: same settings group, changes branch", () => {
   // Going back to the first result and changing something else makes a sibling branch.
   const d = placeRun(t, { from: a.result.id, mode: "automatic", prompt: prompt("a, warm", 4), workflow: wf });
   assert.equal(d.version.parent, a.version.id);
-  const { lane } = lanes(t.versions);
-  assert.equal(lane.get(c.version.id), lane.get(a.version.id));
-  assert.notEqual(lane.get(d.version.id), lane.get(a.version.id));
+  assert.equal(c.version.branch, a.version.branch);
+  assert.notEqual(d.version.branch, a.version.branch);
 });
 
 test("checkpoint mode collects runs until closed", () => {
@@ -225,4 +224,45 @@ test("old trees get numbers and lose generic names, keeping names the user typed
   assert.deepEqual(t.versions.map((x) => x.no), ["1.01", "1.02", "2.01", "1.03"]);
   assert.deepEqual(t.versions.map((x) => x.name), ["", "", "Hero shot", ""]);
   assert.equal(numberVersions(t).versions[2].no, "2.01"); // idempotent
+});
+
+test("summarizeChanges counts added, removed and changed", () => {
+  const ch = [{ what: "added" }, { what: "removed" }, { what: "replaced" }, { key: "cfg", from: "1", to: "2" }, { key: "text", del: [], ins: ["x"] }];
+  assert.deepEqual(summarizeChanges(ch), { add: 1, del: 1, chg: 3 });
+});
+
+test("changing nodes starts a new branch; changing values stays on the branch", () => {
+  const t = newTree();
+  const base = withNodes("KSampler");
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: base });
+  const b = placeRun(t, { from: a.result.id, mode: "automatic", prompt: prompt("a, b", 2), workflow: base });
+  assert.equal(b.version.no, "1.02");                       // values only: next point
+  const s = noteStructure(t, { from: b.result.id, mode: "automatic", prompt: prompt("a, b", 2), workflow: withNodes("KSampler", "NewNode") });
+  assert.equal(s.version.no, "2.01");                       // nodes changed: new branch
+  const more = noteStructure(t, { from: b.result.id, mode: "automatic", prompt: prompt("a, b", 2), workflow: withNodes("KSampler", "NewNode", "Other") });
+  assert.equal(more.version, s.version);                    // several node edits before a run: one branch
+  const run = placeRun(t, { from: b.result.id, mode: "automatic", prompt: prompt("a, b", 3), workflow: withNodes("KSampler", "NewNode", "Other") });
+  assert.equal(run.version.no, "2.01");
+  const next = placeRun(t, { from: run.result.id, mode: "automatic", prompt: prompt("a, c", 4), workflow: withNodes("KSampler", "NewNode", "Other") });
+  assert.equal(next.version.no, "2.02");                    // back to values: next point of the new branch
+  const swapped = placeRun(t, { from: next.result.id, mode: "automatic", prompt: prompt("a, c", 5), workflow: withNodes("KSampler", "Swapped", "Other") });
+  assert.equal(swapped.version.no, "3.01");                 // a replaced node counts too
+});
+
+test("lanes: the two newest branches get their own lane, older ones share the first", () => {
+  const v = (id, parent, created, branch) => ({ id, parent, created, branch });
+  const vs = [v("a", null, 1, 1), v("b", "a", 2, 2), v("c", "b", 3, 3), v("d", "c", 4, 4), v("e", "d", 5, 4)];
+  const { lane, count } = lanes(vs);
+  assert.equal(count, 3);
+  assert.equal(lane.get("a"), lane.get("b"));            // branches 1 and 2 are history: one column
+  assert.notEqual(lane.get("c"), lane.get("a"));         // 3 and 4 are active
+  assert.notEqual(lane.get("c"), lane.get("d"));
+  assert.equal(lane.get("d"), lane.get("e"));
+  assert.equal(lanes([v("x", null, 1, 1), v("y", "x", 2, 2)]).count, 2);  // nothing old: no empty lane
+});
+
+test("activeBranches picks the branches with the newest activity", () => {
+  const v = (id, created, branch) => ({ id, created, branch });
+  const act = activeBranches([v("a", 1, 1), v("b", 5, 2), v("c", 3, 3), v("d", 9, 1)]);
+  assert.deepEqual([...act].sort(), [1, 2]);   // branch 1 was touched again at 9
 });

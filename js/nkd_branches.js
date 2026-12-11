@@ -2,9 +2,9 @@
 // Rewrite of Branches v0.1.1 (MIT, Branches contributors); see LICENSE-Branches-MIT.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { addExternal, chainBetween, differences, findResult, findVersion, label, lanes, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
+import { addExternal, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, activeBranches, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.5.0";
+const REV = "0.7.3";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -24,7 +24,7 @@ let filter = "";
 let pop = null;
 let mountedAt = 0;                     // hover card shown beside the sidebar
 const expanded = new Set(), picked = new Map();
-const branchOpen = new Map();       // tree id → { open: Set of branch numbers, seen: Set, cur: version the canvas continues from }
+const folds = new Map();            // tree id → { open: branches unfolded in the panel, cur: version the canvas continues from }
 
 const setting = (id) => app.extensionManager.setting.get(id);
 const activeWorkflow = () => app.extensionManager.workflow?.activeWorkflow;
@@ -46,6 +46,8 @@ function el(tag, attrs = {}, ...kids) {
 }
 // Lucide icons (the set the Comfy frontend uses), drawn in the colour of the text around them.
 const ICONS = {
+  "copy": "<g><rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/></g>",
+  "network": "<g><rect width=\"6\" height=\"6\" x=\"16\" y=\"16\" rx=\"1\"/><rect width=\"6\" height=\"6\" x=\"2\" y=\"16\" rx=\"1\"/><rect width=\"6\" height=\"6\" x=\"9\" y=\"2\" rx=\"1\"/><path d=\"M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3m-7-4V8\"/></g>",
   "undo-2": "<g><path d=\"M9 14L4 9l5-5\"/><path d=\"M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11\"/></g>",
   "chevron-down": "<path d=\"m6 9l6 6l6-6\"/>",
   "chevron-right": "<path d=\"m9 18l6-6l-6-6\"/>",
@@ -514,10 +516,22 @@ function compare(a, b) {
 
 const STATUS = { queued: "queued", running: "generating", complete: "done", error: "failed", interrupted: "interrupted", unknown: "no server record" };
 
+const GLYPH = { add: "+", del: "\u2212", chg: "~" };
+
+// "+1 −1 ~3": how many nodes or values were added, removed and changed, readable without opening the version.
+function deltas(v, nodesOnly = false) {
+  if (!v.parent || !v.changes.length) return null;
+  const s = summarizeChanges(v.changes), parts = [["add", "added"], ["del", "removed"], ["chg", "changed"]].filter(([k]) => s[k] && (!nodesOnly || k !== "chg"));
+  if (!parts.length) return null;
+  const text = parts.map(([k, w]) => `${s[k]} ${w}`).join(", ");
+  return el("span", { class: "nkd-br-deltas", title: text, "aria-label": text }, parts.map(([k]) => el("span", { class: k }, `${GLYPH[k]}${s[k]}`)));
+}
+
 function changeList(v) {
   if (!v.parent) return el("ul", { class: "nkd-br-chg" }, el("li", {}, el("span", { class: "k" }, "Root"), el("span", {}, "first generation of this tree")));
   if (!v.changes.length) return null;
-  return el("ul", { class: "nkd-br-chg" }, v.changes.slice(0, 6).map((c) => el("li", {},
+  return el("ul", { class: "nkd-br-chg" }, v.changes.slice(0, 6).map((c) => el("li", { class: changeKind(c) },
+    el("span", { class: "g", "aria-hidden": "true" }, GLYPH[changeKind(c)]),
     el("span", { class: "k" }, `${c.title}${c.key ? ": " + c.key : ""}`),
     el("span", { class: "v" }, c.what ? c.what : c.del ? [c.del.map((x) => [el("del", {}, x), " "]), c.ins.map((x) => [el("ins", {}, "+ " + x), " "])] : `${c.from} → ${c.to}`))),
     v.changes.length > 6 ? el("li", { class: "more" }, `+${v.changes.length - 6} more`) : null);
@@ -547,24 +561,91 @@ function confirmMerge(tree, [from, to]) {
     } }, "Merge"));
 }
 
-// New branches open when they are the newest or the one the canvas continues from; the rest start folded.
-function openBranches(tree, cursorId) {
-  let st = branchOpen.get(tree.id);
-  if (!st) branchOpen.set(tree.id, st = { open: new Set(), seen: new Set(), cur: null });
-  const newest = tree.versions.reduce((a, b) => (b.created > a.created ? b : a));
-  const cur = tree.versions.find((v) => v.id === cursorId || v.results.some((r) => r.id === cursorId));
-  for (const b of new Set(tree.versions.map((v) => v.branch))) if (!st.seen.has(b)) { st.seen.add(b); if (b === newest.branch) st.open.add(b); }
-  if (cur && cur.id !== st.cur) { st.cur = cur.id; st.open.add(cur.branch); }
-  return st.open;
+// The whole tree at once: one column per branch, one row per version (newest on top), forks drawn as curves.
+function openMap(tree) {
+  const d = dialog(`Map of ${tree.name}`, true);
+  d.el.classList.add("map");
+  const vs = [...tree.versions].sort((a, b) => b.created - a.created);
+  const first = new Map();
+  for (const v of tree.versions) first.set(v.branch, Math.min(first.get(v.branch) ?? Infinity, v.created));
+  const order = [...first].sort((a, b) => a[1] - b[1]).map(([b]) => b);
+  const CW = order.length > 30 ? 20 : 26, RH = 22, GUTTER = 64, TOP = 16;
+  const col = new Map(order.map((b, i) => [b, i])), row = new Map(vs.map((v, i) => [v.id, i]));
+  const X = (v) => GUTTER + col.get(v.branch) * CW + CW / 2, Y = (v) => TOP + row.get(v.id) * RH + RH / 2;
+  const NSV = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NSV, "svg");
+  svg.setAttribute("width", GUTTER + order.length * CW + 16); svg.setAttribute("height", TOP + vs.length * RH + 16);
+  svg.setAttribute("role", "group"); svg.setAttribute("aria-label", "Versions of the tree");
+  const add = (tag, attrs, text) => { const n = document.createElementNS(NSV, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; svg.append(n); return n; };
+  const lane = (v) => `var(--nkd-br-lane-${col.get(v.branch) % 5})`;
+  // Day boundaries give the rows a sense of time.
+  let day = "";
+  vs.forEach((v, i) => {
+    const t = new Date(v.created).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+    if (t === day) return;
+    day = t;
+    const y = TOP + i * RH;
+    add("line", { x1: 0, x2: svg.getAttribute("width"), y1: y, y2: y, class: "day" });
+    add("text", { x: 4, y: y + 14, class: "daylabel" }, t);
+  });
+  for (const v of vs) {
+    const p = v.parent && findVersion(tree, v.parent);
+    if (!p) continue;
+    const d0 = p.branch === v.branch ? `M${X(p)} ${Y(p)} L${X(v)} ${Y(v)}` : `M${X(p)} ${Y(p)} C${X(v)} ${Y(p)} ${X(v)} ${Y(p)} ${X(v)} ${Y(v)}`;
+    add("path", { d: d0, fill: "none", stroke: lane(v), "stroke-width": 1.6 });
+  }
+  const cursor = cursors.get(activeWorkflow()) ?? tree.cursor;
+  // The popover is a top-layer sibling of the page, so it has to live inside the modal to be seen.
+  d.el.append(pop);
+  d.el.addEventListener("close", () => { hidePop(); document.body.append(pop); });
+  const here = tree.versions.find((v) => v.id === cursor || v.results.some((r) => r.id === cursor));
+  for (const v of vs) {
+    const isRoot = !v.parent, start = !isRoot && findVersion(tree, v.parent)?.branch !== v.branch;
+    if (v === here) add("circle", { cx: X(v), cy: Y(v), r: 9, fill: "none", stroke: "var(--primary)", "stroke-width": 2 });
+    add("circle", { cx: X(v), cy: Y(v), r: isRoot || start ? 6 : 4.5, fill: v.results.length ? lane(v) : "var(--background)", stroke: lane(v), "stroke-width": 1.6, "stroke-dasharray": tree.open === v.id ? "3 2" : "none" });
+    const hit = add("circle", { cx: X(v), cy: Y(v), r: 10, fill: "transparent", class: "hit", tabindex: 0, role: "button", "aria-label": `${label(v)}, ${ago(v.created)}` });
+    const go = () => { d.close(); reveal(tree, v); };
+    hit.addEventListener("mouseenter", () => showPop(v, hit)); hit.addEventListener("focus", () => showPop(v, hit));
+    hit.addEventListener("mouseleave", hidePop); hit.addEventListener("blur", hidePop);
+    hit.addEventListener("click", go);
+    hit.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
+  }
+  for (const b of order) { // branch number above its newest point
+    const tip = vs.find((v) => v.branch === b);
+    add("text", { x: X(tip), y: Y(tip) - 9, class: "branchlabel", "text-anchor": "middle" }, b);
+  }
+  d.body.append(svg);
+  d.foot.append(el("span", { class: "m" }, "Filled dot: has results. Hollow: not run yet. Ring: where the canvas is."));
+  d.body.addEventListener("scroll", hidePop);
 }
 
-function branchRow(tree, branch, vs, isOpen) {
-  const first = vs.reduce((a, b) => (b.created < a.created ? b : a)), from = findVersion(tree, first.parent);
-  const tip = vs[0];
-  return el("button", { type: "button", class: "nkd-br-branch", "aria-expanded": String(isOpen), "data-branch": branch, "data-tip": tip.id,
-    onclick: () => { const st = branchOpen.get(tree.id); isOpen ? st.open.delete(branch) : st.open.add(branch); hidePop(); render(); } },
-    pi(isOpen ? "chevron-down" : "chevron-right"), el("span", { class: "b" }, `Branch ${branch}`),
-    el("span", { class: "m" }, `${vs.length} points${from ? `, from ${from.no}` : ""}`));
+// Bring a version's card into view in the panel.
+function reveal(tree, v) {
+  expanded.add(v.id);
+  foldsOf(tree).open.add(v.branch);
+  filter = "";
+  render();
+  setTimeout(() => root?.querySelector(`[data-id="${v.id}"]`)?.scrollIntoView({ block: "center" }), 120);
+}
+
+const mark = (icon, text, tone = "") => el("span", { class: `nkd-br-mark ${tone}`, title: text, role: "img", "aria-label": text }, pi(icon));
+
+function foldsOf(tree, cursorId) {
+  let st = folds.get(tree.id);
+  if (!st) folds.set(tree.id, st = { open: new Set(), cur: null });
+  const cur = cursorId && tree.versions.find((v) => v.id === cursorId || v.results.some((r) => r.id === cursorId));
+  if (cur && cur.id !== st.cur) { st.cur = cur.id; st.open.add(cur.branch); }
+  return st;
+}
+
+// One row for a run of versions of an older branch. The chips are what started the branch.
+function branchRow(tree, branch, run, isOpen) {
+  const first = tree.versions.filter((v) => v.branch === branch).reduce((a, b) => (b.created < a.created ? b : a)), from = findVersion(tree, first.parent);
+  return el("button", { type: "button", class: "nkd-br-branch", "aria-expanded": String(isOpen), "data-ids": run.map((v) => v.id).join(","),
+    title: `Branch ${branch}${from ? `, started from ${from.no}` : ""}`,
+    onclick: () => { isOpen ? foldsOf(tree).open.delete(branch) : foldsOf(tree).open.add(branch); hidePop(); render(); } },
+    pi(isOpen ? "chevron-down" : "chevron-right"), el("span", { class: "b" }, el("span", { class: "w" }, "Branch "), branch), deltas(first, true),
+    el("span", { class: "m" }, `${run.length} ${run.length === 1 ? "point" : "points"}`));
 }
 
 function card(tree, v, cursorId) {
@@ -573,11 +654,11 @@ function card(tree, v, cursorId) {
   const name = el("span", { class: "nkd-br-name", title: "Double-click to name" }, el("b", { class: "nkd-br-no" }, v.no), v.name ? ` ${v.name}` : "");
   name.addEventListener("dblclick", (e) => { e.stopPropagation(); rename(tree, v, name); });
   const failed = v.results.some((x) => x.status === "error"), busy = v.results.some((x) => x.status === "running" || x.status === "queued");
-  const head = el("div", { class: "nkd-br-head" }, name,
+  const head = el("div", { class: "nkd-br-head" }, name, deltas(v),
     v.results.length > 1 ? el("span", { class: "nkd-br-count", title: `${v.results.length} results` }, `×${v.results.length}`) : null,
     busy ? el("span", { class: "nkd-br-state spin", title: "Generating" }, pi("loader-circle")) : failed ? el("span", { class: "nkd-br-state err", title: "A run failed" }, pi("triangle-alert")) : null,
-    v.external ? el("span", { class: "nkd-br-pill ext", title: v.file }, v.proposal ? "proposal" : "external") : null,
-    isOpen ? el("span", { class: "nkd-br-pill cp" }, "open") : isCur ? el("span", { class: "nkd-br-pill" }, "current") : null,
+    v.external ? mark(v.proposal ? "copy" : "pencil", v.proposal ? `Proposal: ${v.file}` : `Changed outside the canvas: ${v.file}`) : null,
+    isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : isCur ? el("span", { class: "nkd-br-now", title: "Where the canvas is", role: "img", "aria-label": "Where the canvas is" }) : null,
     el("button", { type: "button", class: "nkd-br-icon star", "aria-label": `Bring the values of ${label(v)} back to the canvas`, title: "Bring these values back to this canvas (Ctrl+Z undoes it)",
       onclick: (e) => { e.stopPropagation(); applyValues(tree, v, r); } }, pi("undo-2")),
     el("button", { type: "button", class: `nkd-br-icon star${v.favorite ? " on" : ""}`, "aria-pressed": String(v.favorite), "aria-label": v.favorite ? "Remove from favorites" : "Add to favorites",
@@ -619,35 +700,45 @@ function card(tree, v, cursorId) {
 }
 
 // Details for a collapsed version, shown beside the sidebar on hover (card row or graph dot).
+function startsBranch(v) {
+  const p = v.parent && current && findVersion(current, v.parent);
+  return p && p.branch !== v.branch ? el("div", { class: "m" }, `Starts branch ${v.branch}, from ${p.no}`) : null;
+}
+
 function showPop(v, anchor) {
   if (!pop) return;
   const r = v.results.find((x) => x.id === picked.get(v.id)) || v.results.at(-1), img = bestImage(r);
-  pop.replaceChildren(
+  pop.replaceChildren(...[
     img ? el("img", { src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "" }) : null,
     el("div", { class: "t" }, label(v)),
+    deltas(v),
+    startsBranch(v),
     el("div", { class: "m" }, `${ago(v.created)}, ${v.results.length} result${v.results.length === 1 ? "" : "s"}${r ? `, ${STATUS[r.status] || r.status}` : ""}`),
     r?.seeds.length ? el("div", { class: "m mono" }, r.seeds.map((s) => `${s.key} ${s.value}`).join(", ")) : null,
     changeList(v),
-    el("div", { class: "m hint" }, "Click to see all results and actions"));
+    el("div", { class: "m hint" }, anchor.closest?.("dialog") ? "Click to find it in the panel" : "Click to see all results and actions")].filter(Boolean));
   pop.hidden = false;
   const side = root.getBoundingClientRect(), a = anchor.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
-  pop.style.left = `${side.left < innerWidth / 2 ? side.right + 8 : side.left - w - 8}px`;
+  // In the map the card sits beside the point; in the panel it sits beside the sidebar.
+  const beside = anchor.closest?.("dialog") ? (a.right + 12 + w > innerWidth - 8 ? a.left - w - 12 : a.right + 12) : side.left < innerWidth / 2 ? side.right + 8 : side.left - w - 8;
+  pop.style.left = `${beside}px`;
   pop.style.top = `${Math.max(8, Math.min(a.top, innerHeight - h - 8))}px`;
 }
 function hidePop() { if (pop) pop.hidden = true; }
 
 function applyFilter() {
   if (!root || !current) return;
-  const closed = new Set([...root.querySelectorAll('.nkd-br-branch[aria-expanded="false"]')].map((b) => b.dataset.branch));
-  for (const b of root.querySelectorAll(".nkd-br-branch")) b.hidden = !!filter; // a search shows matches from every branch
+  // A search shows matches from every branch, with no rows; without one, old branches stay folded.
+  for (const b of root.querySelectorAll(".nkd-br-branch")) b.hidden = !!filter;
+  for (const run of root.querySelectorAll(".nkd-br-run")) run.hidden = !filter && run.dataset.open !== "true";
   for (const c of root.querySelectorAll(".nkd-br-card")) {
     const v = findVersion(current, c.dataset.id);
-    if (!filter) { c.hidden = closed.has(String(v.branch)); continue; }
-    c.hidden = !`${label(v)} ${JSON.stringify(Object.keys(v.prompt || {}).length ? v.prompt : v.workflow.nodes.map((n) => n.widgets_values))}`.toLowerCase().includes(filter);
+    c.hidden = !!filter && !`${label(v)} ${JSON.stringify(Object.keys(v.prompt || {}).length ? v.prompt : v.workflow.nodes.map((n) => n.widgets_values))}`.toLowerCase().includes(filter);
   }
   drawGraph();
 }
 
+// The newest branches get a lane each; everything older shares the first lane. The map shows them all apart.
 function drawGraph() {
   const hist = root?.querySelector(".nkd-br-history"), svg = hist?.querySelector("svg");
   if (!svg || !current) return;
@@ -655,26 +746,32 @@ function drawGraph() {
   const w = Math.max(26, count * 14 + 14), NS = svg.namespaceURI;
   hist.style.paddingLeft = w + "px";
   svg.setAttribute("width", w); svg.setAttribute("height", hist.scrollHeight); svg.replaceChildren();
-  const cards = new Map([...hist.querySelectorAll(".nkd-br-card")].filter((c) => !c.hidden).map((c) => [c.dataset.id, c]));
-  const x = (v) => 10 + lane.get(v.id) * 14, y = (v) => cards.get(v.id).offsetTop + 15;
+  const cards = new Map([...hist.querySelectorAll(".nkd-br-card")].filter((c) => !c.hidden && !c.closest(".nkd-br-run[hidden]")).map((c) => [c.dataset.id, c]));
+  // A version inside a folded row is drawn on that row, so the line through the history never breaks.
+  const rows = new Map();
+  for (const r of hist.querySelectorAll(".nkd-br-branch")) if (!r.hidden) for (const id of r.dataset.ids.split(",")) rows.set(id, r);
+  const x = (v) => 10 + lane.get(v.id) * 14;
+  const y = (v) => { const c = cards.get(v.id), r = rows.get(v.id); return c ? c.offsetTop + 15 : r ? r.offsetTop + r.offsetHeight / 2 : null; };
   const color = (v) => `var(--nkd-br-lane-${lane.get(v.id) % 5})`;
   const add = (tag, a) => { const n = document.createElementNS(NS, tag); for (const k in a) n.setAttribute(k, a[k]); svg.append(n); };
   for (const v of current.versions) {
     const p = v.parent && findVersion(current, v.parent);
-    if (!p || !cards.has(v.id) || !cards.has(p.id)) continue;
+    if (!p || (!cards.has(v.id) && !cards.has(p.id) && rows.get(v.id) === rows.get(p.id))) continue;
     const x0 = x(p), y0 = y(p), x1 = x(v), y1 = y(v);
+    if (y0 == null || y1 == null) continue;
     const dir = y1 < y0 ? -1 : 1, bend = y0 + dir * Math.min(30, Math.abs(y1 - y0));
     add("path", { d: `M${x0} ${y0} C${x1} ${y0 + dir * 18},${x1} ${y0 + dir * 18},${x1} ${bend} L${x1} ${y1}`, fill: "none", stroke: color(v), "stroke-width": 1.6, "stroke-dasharray": current.open === v.id ? "3 3" : "none" });
   }
-  for (const b of hist.querySelectorAll('.nkd-br-branch[aria-expanded="false"]')) {
-    const tip = findVersion(current, b.dataset.tip);
-    if (!tip || b.hidden) continue;
-    add("circle", { cx: x(tip), cy: b.offsetTop + b.offsetHeight / 2, r: 3.5, fill: "none", stroke: color(tip), "stroke-width": 1.6 });
+  for (const r of hist.querySelectorAll('.nkd-br-branch[aria-expanded="false"]')) {
+    const v = findVersion(current, r.dataset.ids.split(",")[0]);
+    if (!v || r.hidden) continue;
+    add("circle", { cx: x(v), cy: r.offsetTop + r.offsetHeight / 2, r: 2.5, fill: color(v) });
   }
   for (const v of current.versions) {
     const c = cards.get(v.id);
     if (!c) continue;
-    add("circle", { cx: x(v), cy: y(v), r: c.classList.contains("cur") ? 5 : 3.5, fill: current.open === v.id ? "var(--background)" : color(v), stroke: color(v), "stroke-width": 1.6 });
+    const p = v.parent && findVersion(current, v.parent), start = p && p.branch !== v.branch;
+    add("circle", { cx: x(v), cy: y(v), r: c.classList.contains("cur") ? 5.5 : start ? 4.5 : 3.5, fill: current.open === v.id ? "var(--background)" : color(v), stroke: color(v), "stroke-width": 1.6 });
     const hit = document.createElementNS(NS, "circle");
     for (const [k, val] of Object.entries({ cx: x(v), cy: y(v), r: 9, fill: "transparent", class: "hit" })) hit.setAttribute(k, val);
     hit.addEventListener("mouseenter", () => { if (!expanded.has(v.id)) showPop(v, c); });
@@ -714,7 +811,8 @@ function paint() {
   menu.addEventListener("click", (e) => { if (e.target.closest("[role=menuitem]")) menu.open = false; });
 
   const head = el("div", { class: "nkd-br-top" },
-    el("div", { class: "nkd-br-row" }, el("span", { class: "nkd-br-title" }, "Branches"), menu),
+    el("div", { class: "nkd-br-row" }, el("span", { class: "nkd-br-title" }, "Branches"),
+      el("button", { type: "button", class: "nkd-br-icon", "aria-label": "Open the map of all changes", title: "Map of all changes", disabled: !tree?.versions.length, onclick: () => openMap(tree) }, pi("network")), menu),
     tree ? el("input", { class: "nkd-br-treename", value: tree.name, "aria-label": "Tree name", oninput: (e) => { if (e.target.value.trim()) tree.name = e.target.value.trim(); }, onchange: () => save(tree) }) : null,
     el("div", { class: "nkd-br-seg", role: "radiogroup", "aria-label": "Versioning" },
       el("button", { type: "button", role: "radio", "aria-checked": String(mode === "automatic"), class: mode === "automatic" ? "on" : "", onclick: setMode("automatic"),
@@ -733,15 +831,16 @@ function paint() {
   } else {
     const cursorId = cursors.get(activeWorkflow()) ?? tree.cursor;
     const hist = el("div", { class: "nkd-br-history" }, document.createElementNS("http://www.w3.org/2000/svg", "svg"));
-    const groups = new Map();
-    for (const v of tree.versions) (groups.get(v.branch) || groups.set(v.branch, []).get(v.branch)).push(v);
-    const open = openBranches(tree, cursorId);
-    const newest = (vs) => Math.max(...vs.map((v) => v.created));
-    for (const [branch, vs] of [...groups].sort((a, b) => newest(b[1]) - newest(a[1]))) {
-      vs.sort((a, b) => b.created - a.created);
-      if (vs.length > 1) hist.append(branchRow(tree, branch, vs, open.has(branch)));
-      else open.add(branch);
-      for (const v of vs) hist.append(card(tree, v, cursorId));
+    // The two active branches show every point; older branches fold into one row each.
+    const sorted = [...tree.versions].sort((a, b) => b.created - a.created), active = activeBranches(tree.versions), st = foldsOf(tree, cursorId);
+    for (let i = 0; i < sorted.length;) {
+      const v = sorted[i];
+      if (active.has(v.branch)) { hist.append(card(tree, v, cursorId)); i++; continue; }
+      let j = i;
+      while (j < sorted.length && sorted[j].branch === v.branch) j++;
+      const run = sorted.slice(i, j), isOpen = st.open.has(v.branch);
+      i = j;
+      hist.append(branchRow(tree, v.branch, run, isOpen), el("div", { class: "nkd-br-run", "data-open": String(isOpen), hidden: !isOpen }, run.map((x) => card(tree, x, cursorId))));
     }
     list.append(hist);
   }
@@ -786,8 +885,20 @@ const CSS = `
 .nkd-br-search input{flex:1;min-width:0;padding:6px 0;border:0;background:none;color:var(--foreground);outline:none;font:inherit}
 .nkd-br-search:focus-within{outline:1px solid var(--ring)}
 .nkd-br-list{flex:1;min-height:0;overflow:auto}
-.nkd-br-history{position:relative;padding:8px 8px 16px 0;--nkd-br-lane-0:var(--primary);--nkd-br-lane-1:var(--muted-foreground);--nkd-br-lane-2:color-mix(in oklab,var(--primary) 50%,var(--foreground));--nkd-br-lane-3:color-mix(in oklab,var(--primary) 50%,var(--muted-foreground));--nkd-br-lane-4:var(--foreground)}
+.nkd-br-history,.nkd-br-dialog.map{--nkd-br-lane-0:var(--muted-foreground);--nkd-br-lane-1:var(--primary);--nkd-br-lane-2:color-mix(in oklab,var(--primary) 50%,var(--foreground));--nkd-br-lane-3:color-mix(in oklab,var(--primary) 50%,var(--muted-foreground));--nkd-br-lane-4:color-mix(in oklab,var(--primary) 25%,var(--muted-foreground))}
+.nkd-br-history{position:relative;padding:8px 8px 16px 0}
 .nkd-br-history>svg{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
+.nkd-br-history>svg .hit{pointer-events:all;cursor:pointer}
+.nkd-br-dialog.map[open]{display:flex;flex-direction:column;width:min(1200px,96vw);height:88vh;max-height:88vh}
+.nkd-br-dialog.map .nkd-br-dbody{flex:1;min-height:0;max-height:none;padding:0;overflow:auto}
+.nkd-br-dialog.map svg{display:block;flex:none}
+.nkd-br-dialog.map .day{stroke:var(--border);stroke-width:1}
+.nkd-br-dialog.map .daylabel,.nkd-br-dialog.map .branchlabel{fill:var(--muted-foreground);font-size:var(--text-xs)}
+.nkd-br-dialog.map .branchlabel{fill:var(--foreground)}
+.nkd-br-dialog.map .hit{cursor:pointer;outline:none}
+.nkd-br-dialog.map .hit:focus-visible{stroke:var(--ring);stroke-width:2}
+.nkd-br-dialog.map .nkd-br-dfoot{justify-content:flex-start;align-items:center;flex-wrap:wrap}
+.nkd-br-dfoot>.m{color:var(--muted-foreground);font-size:var(--text-xs)}
 .nkd-br-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:40px 24px;text-align:center;color:var(--muted-foreground)}
 .nkd-br-empty p{margin:0}
 .nkd-br-empty .nkd-br-svg{width:28px;height:28px}
@@ -802,10 +913,16 @@ const CSS = `
 .nkd-br-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:var(--font-weight-medium)}
 .nkd-br-rename{width:100%;padding:1px 4px;border:1px solid var(--ring);border-radius:var(--radius-sm);background:var(--input);color:var(--foreground);font:inherit}
 .nkd-br-no{font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums}
-.nkd-br-branch{display:flex;align-items:center;gap:6px;width:100%;margin:4px 0 2px;padding:4px 8px;border:0;border-radius:var(--radius-md);background:none;color:var(--muted-foreground);font:inherit;font-size:var(--text-xs);line-height:var(--text-xs--line-height);text-align:left;cursor:pointer}
+.nkd-br-branch{display:flex;align-items:center;gap:8px;width:100%;margin:2px 0;padding:6px 8px;border:0;border-radius:var(--radius-md);background:none;color:var(--foreground);font:inherit;text-align:left;cursor:pointer}
 .nkd-br-branch:hover{background:color-mix(in oklab,var(--accent) 40%,transparent)}
-.nkd-br-branch[hidden]{display:none}
-.nkd-br-branch .b{color:var(--foreground);font-weight:var(--font-weight-medium)}
+.nkd-br-branch[hidden],.nkd-br-run[hidden]{display:none}
+.nkd-br-branch .b{flex:none;font-weight:var(--font-weight-medium);white-space:nowrap}
+.nkd-br-branch .b .w{color:var(--muted-foreground);font-weight:normal}
+.nkd-br-branch .m{margin-left:auto;color:var(--muted-foreground);font-size:var(--text-xs);white-space:nowrap}
+.nkd-br-deltas{display:inline-flex;gap:6px;font-size:var(--text-xs);font-variant-numeric:tabular-nums;white-space:nowrap}
+.nkd-br-deltas span,.nkd-br-chg .g{color:var(--muted-foreground)}
+.nkd-br-chg .g{flex:none;width:1ch;text-align:center}
+.nkd-br-pop .nkd-br-deltas{margin:2px 0}
 .nkd-br-count{font-size:var(--text-xs);color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 .nkd-br-state{display:grid;place-items:center;color:var(--muted-foreground)}
 .nkd-br-state.err{color:var(--destructive)}
@@ -814,7 +931,6 @@ const CSS = `
 .nkd-br-icon.star:not(.on){opacity:0}
 .nkd-br-card:hover .nkd-br-icon.star,.nkd-br-icon.star:focus-visible{opacity:1}
 .nkd-br-head .nkd-br-icon{width:24px;height:24px}
-.nkd-br-history>svg .hit{pointer-events:all;cursor:pointer}
 .nkd-br-pop{position:fixed;z-index:1100;width:260px;padding:12px;border-radius:var(--radius-lg);background:var(--popover);color:var(--foreground);box-shadow:var(--shadow-lg);pointer-events:none;font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
 .nkd-br-pop[hidden]{display:none}
 .nkd-br-pop img{display:block;width:100%;max-height:260px;object-fit:contain;margin-bottom:8px;border-radius:var(--radius-md);outline:1px solid var(--border);outline-offset:-1px}
@@ -823,9 +939,9 @@ const CSS = `
 .nkd-br-pop .mono{font-family:ui-monospace,Consolas,monospace}
 .nkd-br-pop .hint{margin-top:6px}
 .nkd-br-pop .nkd-br-chg{margin-top:6px}
-.nkd-br-pill{padding:0 8px;border:1px solid var(--primary);border-radius:999px;color:var(--primary);font-size:var(--text-xs);line-height:var(--text-xs--line-height);white-space:nowrap}
-.nkd-br-pill.cp{border-color:var(--warning);color:var(--warning)}
-.nkd-br-pill.ext{border-color:var(--muted-foreground);color:var(--muted-foreground)}
+.nkd-br-now{flex:none;width:8px;height:8px;border-radius:50%;background:var(--primary)}
+.nkd-br-mark{flex:none;display:grid;place-items:center;color:var(--muted-foreground)}
+.nkd-br-mark.warn{color:var(--warning)}
 .nkd-br-chg{display:flex;flex-direction:column;gap:2px;margin:6px 0 0;padding:0;list-style:none;font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
 .nkd-br-chg li{display:flex;gap:6px;min-width:0}
 .nkd-br-chg .k{flex-shrink:0;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted-foreground)}
@@ -980,9 +1096,9 @@ app.registerExtension({
     console.log(`[NKD Branches] rev ${REV}`);
     document.head.append(el("style", { id: "nkd-branches-css" }, CSS));
     root = el("div", { class: "nkd-br" });
-    new ResizeObserver(() => drawGraph()).observe(root);
     pop = el("div", { class: "nkd-br-pop", hidden: true, role: "tooltip" });
     document.body.append(pop);
+    new ResizeObserver(() => drawGraph()).observe(root);
     root.addEventListener("scroll", hidePop, true);
     document.addEventListener("keydown", (e) => { if (e.key === "Escape") root.querySelectorAll(".nkd-br-menu[open]").forEach((m) => { m.open = false; m.querySelector("summary").focus(); }); });
     document.addEventListener("click", (e) => { if (!e.target.closest?.(".nkd-br-menu")) root.querySelectorAll(".nkd-br-menu[open]").forEach((m) => (m.open = false)); });

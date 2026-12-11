@@ -140,12 +140,13 @@ function changesFrom(parent, parentResult, prompt, workflow) {
   return [...out, ...nodeChanges(workflowOf(parent, parentResult), workflow).filter((c) => !seen.has(c.id))];
 }
 
-// Versions are numbered like branch.point ("2.07"): a version continues its parent's branch when it is the
-// parent's first child, and starts a new branch otherwise. The number never changes once given.
-export function numberFor(tree, parent) {
+// Versions are numbered like branch.point ("2.07"). A version continues its parent's branch when only values
+// changed and it is the parent's first child. Changing the nodes (`reshape`) or forking from a point that
+// already has a child starts a new branch. The number never changes once given.
+export function numberFor(tree, parent, reshape = false) {
   const vs = tree.versions;
   let branch;
-  if (parent?.branch && !vs.some((v) => v.parent === parent.id)) branch = parent.branch;
+  if (!reshape && parent?.branch && !vs.some((v) => v.parent === parent.id)) branch = parent.branch;
   else branch = vs.length ? Math.max(...vs.map((v) => v.branch || 0)) + 1 : 1;
   const n = Math.max(0, ...vs.filter((v) => v.branch === branch).map((v) => v.n)) + 1;
   return { branch, n, no: `${branch}.${String(n).padStart(2, "0")}` };
@@ -158,7 +159,8 @@ export function numberVersions(tree) {
   if (!todo.length) return tree;
   tree.versions = all.filter((v) => v.no);
   for (const v of todo) {
-    Object.assign(v, numberFor(tree, tree.versions.find((p) => p.id === v.parent)));
+    const parent = tree.versions.find((p) => p.id === v.parent);
+    Object.assign(v, numberFor(tree, parent, !!parent && shapeKey(parent) !== shapeKey(v)));
     if (/^(Version|Checkpoint) \d+$/.test(v.name)) v.name = "";
     tree.versions.push(v);
   }
@@ -169,9 +171,17 @@ export function numberVersions(tree) {
 // What the panel calls a version: its number, then the name the user gave it.
 export const label = (v) => (v.name ? `${v.no} ${v.name}` : v.no);
 
+// What a change did, for the colour code: "add", "del" or "chg" (a value, a replaced node or an edited widget).
+export const changeKind = (c) => (c.what === "added" ? "add" : c.what === "removed" ? "del" : "chg");
+export function summarizeChanges(changes) {
+  const out = { add: 0, del: 0, chg: 0 };
+  for (const c of changes) out[changeKind(c)]++;
+  return out;
+}
+
 function newVersion(tree, parent, parentResult, { prompt, workflow, name = "", now, extra }) {
   const version = {
-    id: uid(), parent: parent?.id || null, created: now, favorite: false, name, ...numberFor(tree, parent),
+    id: uid(), parent: parent?.id || null, created: now, favorite: false, name, ...numberFor(tree, parent, !!parent && shapeKey(parent) !== shapeOf(workflow)),
     key: configKey(prompt), shape: shapeOf(workflow), prompt, workflow, results: [],
     changes: changesFrom(parent, parentResult, prompt, workflow), ...extra,
   };
@@ -281,16 +291,22 @@ export function chainBetween(tree, a, b) {
   return up(b, a) || up(a, b);
 }
 
-// Branch lanes: a version continues its parent's lane if it is the parent's first child.
-export function lanes(versions) {
-  const lane = new Map(), used = new Set();
-  let count = 0;
-  for (const v of [...versions].sort((a, b) => a.created - b.created)) {
-    if (v.parent && lane.has(v.parent) && !used.has(v.parent)) lane.set(v.id, lane.get(v.parent));
-    else lane.set(v.id, count++);
-    if (v.parent) used.add(v.parent);
-  }
-  return { lane, count };
+// Lanes for the panel's drawing: the `keep` newest branches get a lane each and every older branch shares one,
+// so a long history stays a single column. Lanes nobody uses are dropped.
+// The branches still being worked on: the `keep` with the newest activity.
+export function activeBranches(versions, keep = 2) {
+  const last = new Map();
+  for (const v of versions) last.set(v.branch, Math.max(last.get(v.branch) ?? 0, v.created));
+  return new Set([...last].sort((a, b) => b[1] - a[1]).slice(0, keep).map(([b]) => b));
+}
+
+export function lanes(versions, keep = 2) {
+  const first = new Map();
+  for (const v of versions) first.set(v.branch, Math.min(first.get(v.branch) ?? Infinity, v.created));
+  const active = [...activeBranches(versions, keep)].sort((a, b) => first.get(a) - first.get(b));
+  const raw = new Map(versions.map((v) => [v.id, active.includes(v.branch) ? 1 + active.indexOf(v.branch) : 0]));
+  const used = [...new Set(raw.values())].sort((a, b) => a - b);
+  return { lane: new Map([...raw].map(([id, l]) => [id, used.indexOf(l)])), count: used.length };
 }
 
 export function validateTree(t) {
