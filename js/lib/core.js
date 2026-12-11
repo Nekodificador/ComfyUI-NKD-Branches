@@ -83,8 +83,9 @@ export function differences(before = {}, after = {}) {
   return out;
 }
 
+// `model` 2: branches have names and `main` points at the version the workflow is currently "really" at.
 export function newTree(name = "Untitled tree") {
-  return { schema: SCHEMA, id: uid(), name, created: Date.now(), open: null, versions: [] };
+  return { schema: SCHEMA, model: 2, id: uid(), name, created: Date.now(), open: null, versions: [], branches: { 1: { id: 1, name: "main", state: "open" } }, mainBranch: 1, main: null, nextBranch: null };
 }
 
 export const findVersion = (tree, id) => tree.versions.find((v) => v.id === id);
@@ -147,31 +148,140 @@ function changesFrom(parent, parentResult, prompt, workflow) {
   return [...out, ...nodeChanges(workflowOf(parent, parentResult), workflow).filter((c) => !seen.has(c.id))];
 }
 
-// Versions are numbered like branch.point ("2.07"). A version continues its parent's branch when only values
-// changed and it is the parent's first child. Changing the nodes (`reshape`) or forking from a point that
-// already has a child starts a new branch. The number never changes once given.
-export function numberFor(tree, parent, reshape = false) {
-  const vs = tree.versions;
+// Trees saved before named branches numbered versions like 2.07 by a rule of their own; that numbering is
+// only used to group old versions when such a tree is converted (see migrateBranches).
+function legacyNumber(vs, parent) {
   let branch;
-  if (!reshape && parent?.branch && !vs.some((v) => v.parent === parent.id)) branch = parent.branch;
+  if (parent?.branch && !vs.some((v) => v.parent === parent.id)) branch = parent.branch;
   else branch = vs.length ? Math.max(...vs.map((v) => v.branch || 0)) + 1 : 1;
-  const n = Math.max(0, ...vs.filter((v) => v.branch === branch).map((v) => v.n)) + 1;
-  return { branch, n, no: `${branch}.${String(n).padStart(2, "0")}` };
+  return { branch, n: Math.max(0, ...vs.filter((v) => v.branch === branch).map((v) => v.n)) + 1 };
 }
 
-// Trees saved before numbering: give every version its number in creation order, and drop the old
-// "Version 160" style names (a name the user typed stays).
-export function numberVersions(tree) {
-  const all = tree.versions, todo = all.filter((v) => !v.no).sort((a, b) => a.created - b.created);
+function numberVersions(tree) {
+  const all = tree.versions, todo = all.filter((v) => !v.branch).sort((a, b) => a.created - b.created);
   if (!todo.length) return tree;
-  tree.versions = all.filter((v) => v.no);
+  const done = all.filter((v) => v.branch);
   for (const v of todo) {
-    const parent = tree.versions.find((p) => p.id === v.parent);
-    Object.assign(v, numberFor(tree, parent, !!parent && shapeKey(parent) !== shapeKey(v)));
+    Object.assign(v, legacyNumber(done, done.find((p) => p.id === v.parent)));
     if (/^(Version|Checkpoint) \d+$/.test(v.name)) v.name = "";
-    tree.versions.push(v);
+    done.push(v);
   }
-  tree.versions = all;
+  return tree;
+}
+
+/* ---- branches ---- */
+
+export function ancestors(tree, id) {
+  const out = new Set();
+  for (let v = findVersion(tree, id); v && !out.has(v.id); v = findVersion(tree, v.parent)) out.add(v.id);
+  return out;
+}
+
+// The versions that lead to main's head: the line the workflow "really" followed to get where it is.
+export const lineage = (tree) => (tree.main ? ancestors(tree, tree.main) : new Set());
+
+const uniqueName = (tree, base) => {
+  const taken = new Set(Object.values(tree.branches).map((b) => b.name));
+  let name = base, k = 2;
+  while (taken.has(name)) name = `${base} ${k++}`;
+  return name;
+};
+
+function addBranch(tree, name, extra = {}) {
+  const id = Math.max(0, ...Object.keys(tree.branches).map(Number)) + 1;
+  return (tree.branches[id] = { id, name: uniqueName(tree, name), state: "open", ...extra });
+}
+
+// Which branch a new version joins. Going on from main's head stays on main. Going on from the end of a branch
+// stays on that branch. Going on from a point that already has a child, or after Start branch, opens another.
+function branchFor(tree, parent) {
+  const next = tree.nextBranch && tree.branches[tree.nextBranch];
+  if (next && next.base === (parent?.id ?? null)) { tree.nextBranch = null; return next.id; }
+  if (!parent || tree.main === parent.id) return tree.mainBranch;
+  if (!tree.versions.some((v) => v.parent === parent.id)) return parent.branch;
+  return addBranch(tree, `branch-${Object.keys(tree.branches).length}`).id;
+}
+
+// Branches that have points, newest activity first. `off` counts the points main does not carry.
+export function branchList(tree) {
+  const line = lineage(tree), by = new Map(), at = new Map(tree.versions.map((v, i) => [v.id, i]));
+  for (const v of tree.versions) (by.get(v.branch) || by.set(v.branch, []).get(v.branch)).push(v);
+  return [...by].map(([id, pts]) => {
+    pts.sort((a, b) => b.created - a.created || at.get(b.id) - at.get(a.id));   // newest first; same millisecond: later one first
+    const b = tree.branches[id], off = pts.filter((v) => !line.has(v.id)).length;
+    return { id, name: b.name, state: b.state, isMain: id === tree.mainBranch, points: pts, off, first: pts.at(-1), active: id !== tree.mainBranch && b.state === "open" && off > 0 };
+  }).sort((a, b) => b.points[0].created - a.points[0].created);
+}
+
+export function renameBranch(tree, id, name) {
+  const b = tree.branches[id], clean = name.trim();
+  if (!b || !clean || clean === b.name) return b;
+  b.name = uniqueName(tree, clean);
+  for (const v of tree.versions) if (v.branch === id) v.no = `${b.name} ${v.n}`;
+  return b;
+}
+
+// Start branch: the next point made from `base` goes into a new branch with this name.
+export function startBranch(tree, base, name) {
+  const b = addBranch(tree, name?.trim() || `branch-${Object.keys(tree.branches).length}`, { base: base.id });
+  tree.nextBranch = b.id;
+  return b;
+}
+
+// Branches nobody ever added a point to are dropped, except main and the one that was just started.
+export function pruneBranches(tree) {
+  const used = new Set(tree.versions.map((v) => v.branch));
+  for (const id of Object.keys(tree.branches)) if (!used.has(Number(id)) && Number(id) !== tree.mainBranch && Number(id) !== tree.nextBranch) delete tree.branches[id];
+  if (tree.nextBranch && !tree.branches[tree.nextBranch]) tree.nextBranch = null;
+}
+
+// Make a branch main: main moves to the branch's newest point. What main had made since the branch started is
+// kept as its own archived branch, so nothing is lost. Returns { tip, replaced } (replaced = points moved).
+export function promote(tree, branchId) {
+  const pts = tree.versions.filter((v) => v.branch === branchId);
+  if (branchId === tree.mainBranch || !pts.length) throw Error("Pick a branch other than main.");
+  const tip = pts.reduce((a, b) => (b.created >= a.created ? b : a)), line = ancestors(tree, tip.id);
+  const lost = tree.versions.filter((v) => v.branch === tree.mainBranch && !line.has(v.id)).sort((a, b) => a.created - b.created);
+  if (lost.length) {
+    const nb = addBranch(tree, "main (replaced)", { state: "archived" });
+    lost.forEach((v, i) => { v.branch = nb.id; v.n = i + 1; v.no = `${nb.name} ${v.n}`; });
+  }
+  tree.main = tip.id;
+  tree.updated = Date.now();
+  return { tip, replaced: lost.length };
+}
+
+// A new, independent tree (a new workflow) whose first version is a copy of `version`.
+export function forkTree(tree, version, name) {
+  const t = newTree(name), copy = (x) => JSON.parse(JSON.stringify(x));
+  const root = { id: uid(), parent: null, created: Date.now(), favorite: false, name: "", branch: 1, n: 1, no: "main 1",
+    key: version.key, shape: version.shape ?? shapeOf(version.workflow), prompt: copy(version.prompt), workflow: copy(version.workflow), results: [], changes: [] };
+  t.versions.push(root);
+  t.main = t.cursor = root.id;
+  t.forkedFrom = { tree: tree.id, name: tree.name, version: version.id, no: version.no };
+  return t;
+}
+
+// Trees from before named branches: main is the line that led to where the canvas is now, and every other
+// version goes to a branch of its old group, archived so the panel stays short.
+export function migrateBranches(tree) {
+  if (tree.model === 2) return tree;
+  const vs = tree.versions;
+  tree.model = 2; tree.branches = { 1: { id: 1, name: "main", state: "open" } }; tree.mainBranch = 1; tree.nextBranch = null; tree.main = null;
+  if (!vs.length) return tree;
+  const cur = tree.cursor && (findVersion(tree, tree.cursor) || findResult(tree, tree.cursor)?.version);
+  const head = cur || vs.reduce((a, b) => (b.created > a.created ? b : a)), line = ancestors(tree, head.id);
+  tree.main = head.id;
+  const ids = new Map(), count = {};
+  for (const v of [...vs].sort((a, b) => a.created - b.created)) {
+    if (line.has(v.id)) v.branch = 1;
+    else {
+      if (!ids.has(v.branch)) { const b = addBranch(tree, `branch-${v.branch}`, { state: "archived" }); ids.set(v.branch, b.id); }
+      v.branch = ids.get(v.branch);
+    }
+    v.n = count[v.branch] = (count[v.branch] || 0) + 1;
+    v.no = `${tree.branches[v.branch].name} ${v.n}`;
+  }
   return tree;
 }
 
@@ -187,17 +297,21 @@ export function summarizeChanges(changes) {
 }
 
 function newVersion(tree, parent, parentResult, { prompt, workflow, name = "", now, extra }) {
+  const branch = branchFor(tree, parent), b = tree.branches[branch];
+  const n = 1 + Math.max(0, ...tree.versions.filter((v) => v.branch === branch).map((v) => v.n));
+  b.state = "open";
   const version = {
-    id: uid(), parent: parent?.id || null, created: now, favorite: false, name, ...numberFor(tree, parent, !!parent && shapeKey(parent) !== shapeOf(workflow)),
+    id: uid(), parent: parent?.id || null, created: now, favorite: false, name, branch, n, no: `${b.name} ${n}`,
     key: configKey(prompt), shape: shapeOf(workflow), prompt, workflow, results: [],
     changes: changesFrom(parent, parentResult, prompt, workflow), ...extra,
   };
   tree.versions.push(version);
+  if (branch === tree.mainBranch) tree.main = version.id;
   tree.updated = now;
   return version;
 }
 
-// A node was added or deleted: branch now, without waiting for a run. Further structural edits before the
+// A node was added or deleted: save a point now, without waiting for a run. Further structural edits before the
 // next run fold into that same version, so adding five nodes is one change. Undoing them removes it again.
 export function noteStructure(tree, { from, prompt, workflow, mode, now = Date.now() }) {
   const base = origin(tree, from) || (tree.versions.length ? { version: tree.versions.at(-1), result: null } : null);
@@ -208,7 +322,9 @@ export function noteStructure(tree, { from, prompt, workflow, mode, now = Date.n
     if (parent && shapeKey(parent) === shapeOf(workflow)) { // back to where it branched from
       tree.versions.splice(tree.versions.indexOf(pending), 1);
       if (tree.open === pending.id) tree.open = null;
+      if (tree.main === pending.id) tree.main = pending.parent;
       tree.pending = null;
+      pruneBranches(tree);
       return { removed: pending };
     }
     Object.assign(pending, { key: configKey(prompt), shape: shapeOf(workflow), prompt, workflow, changes: changesFrom(parent, null, prompt, workflow) });
@@ -253,7 +369,7 @@ export function placeRun(tree, { from, mode, prompt, workflow, promptId, now = D
   const pending = findVersion(tree, tree.pending);
   tree.pending = null;
   if (pending && !pending.results.length) {
-    // Branched when a node changed: this run is its first result.
+    // Saved when a node changed: this run is its first result.
     version = pending;
     const base = findVersion(tree, pending.parent);
     Object.assign(version, { key, shape, prompt, workflow, changes: changesFrom(base, null, prompt, workflow) });
@@ -300,6 +416,7 @@ export function mergeVersions(tree, ancestorId, descendantId) {
   if (gone.has(tree.open)) tree.open = last.id;
   if (gone.has(tree.pending)) tree.pending = last.id;
   if (gone.has(tree.cursor)) tree.cursor = last.id;
+  if (gone.has(tree.main)) tree.main = last.id;
   tree.updated = Date.now();
   return last;
 }
@@ -310,22 +427,13 @@ export function chainBetween(tree, a, b) {
   return up(b, a) || up(a, b);
 }
 
-// Lanes for the panel's drawing: the `keep` newest branches get a lane each and every older branch shares one,
-// so a long history stays a single column. Lanes nobody uses are dropped.
-// The branches still being worked on: the `keep` with the newest activity.
-export function activeBranches(versions, keep = 2) {
-  const last = new Map();
-  for (const v of versions) last.set(v.branch, Math.max(last.get(v.branch) ?? 0, v.created));
-  return new Set([...last].sort((a, b) => b[1] - a[1]).slice(0, keep).map(([b]) => b));
-}
-
-export function lanes(versions, keep = 2) {
-  const first = new Map();
-  for (const v of versions) first.set(v.branch, Math.min(first.get(v.branch) ?? Infinity, v.created));
-  const active = [...activeBranches(versions, keep)].sort((a, b) => first.get(a) - first.get(b));
-  const raw = new Map(versions.map((v) => [v.id, active.includes(v.branch) ? 1 + active.indexOf(v.branch) : 0]));
-  const used = [...new Set(raw.values())].sort((a, b) => a - b);
-  return { lane: new Map([...raw].map(([id, l]) => [id, used.indexOf(l)])), count: used.length };
+// Lanes for the panel's drawing: main's line is the first column, each branch still being worked on gets a
+// lane of its own (up to four), and everything else folds into the first column.
+export function lanes(tree) {
+  const open = branchList(tree).filter((b) => b.active).sort((a, b) => a.first.created - b.first.created).map((b) => b.id);
+  const line = lineage(tree);
+  const lane = new Map(tree.versions.map((v) => [v.id, line.has(v.id) || !open.includes(v.branch) ? 0 : Math.min(1 + open.indexOf(v.branch), 4)]));
+  return { lane, count: Math.max(0, ...lane.values()) + 1 };
 }
 
 export function validateTree(t) {
@@ -338,7 +446,9 @@ export function validateTree(t) {
   }
   if (t.open && !seen.has(t.open)) t.open = null;
   if (t.pending && !seen.has(t.pending)) t.pending = null;
-  return numberVersions(t);
+  if (t.model !== 2) { numberVersions(t); migrateBranches(t); }
+  pruneBranches(t);
+  return t;
 }
 
 // Original Branches export (schema 1): flat runs grouped by groupId, each with workflow + prompt + data-URL previews.
@@ -346,6 +456,7 @@ export function validateTree(t) {
 export function migrateV1(old) {
   if (old?.schema !== 1 || !Array.isArray(old.nodes)) throw Error("Not a Branches tree.");
   const tree = { ...newTree(old.name || "Imported tree"), created: old.created || Date.now() };
+  for (const k of ["model", "branches", "mainBranch", "main", "nextBranch"]) delete tree[k]; // converted by validateTree
   const byRun = new Map(), byGroup = new Map(), thumbs = [];
   for (const run of old.nodes) {
     const groupId = run.groupId || run.id;
