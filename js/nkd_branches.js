@@ -2,9 +2,9 @@
 // Rewrite of Branches v0.1.1 (MIT, Branches contributors); see LICENSE-Branches-MIT.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
+import { addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.10.1";
+const REV = "0.12.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -29,6 +29,8 @@ const folds = new Map();            // tree id → { open: branches unfolded in 
 
 const setting = (id) => app.extensionManager.setting.get(id);
 const activeWorkflow = () => app.extensionManager.workflow?.activeWorkflow;
+// Tell ComfyUI the canvas changed, so the tab shows as modified and keeps the change (checkState is its old name).
+const track = (tab) => { const ct = tab?.changeTracker; (ct?.captureCanvasState || ct?.checkState)?.call(ct); };
 const toast = (severity, summary, detail) => app.extensionManager.toast?.add({ severity, summary, detail, life: severity === "error" ? 8000 : 4000 });
 const fail = (e) => { console.error("[NKD Branches]", e); toast("error", "Branches", e.message || String(e)); };
 const thumbURL = (path) => api.apiURL(`/userdata/${encodeURIComponent(path)}`);
@@ -47,6 +49,7 @@ function el(tag, attrs = {}, ...kids) {
 }
 // Lucide icons (the set the Comfy frontend uses), drawn in the colour of the text around them.
 const ICONS = {
+  "bot": "<g><path d=\"M12 8V4H8\"/><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\"/><path d=\"M2 14h2\"/><path d=\"M20 14h2\"/><path d=\"M15 13v2\"/><path d=\"M9 13v2\"/></g>",
   "archive": "<g><rect width=\"20\" height=\"5\" x=\"2\" y=\"3\" rx=\"1\"/><path d=\"M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8\"/><path d=\"M10 12h4\"/></g>",
   "copy": "<g><rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/></g>",
   "network": "<g><rect width=\"6\" height=\"6\" x=\"16\" y=\"16\" rx=\"1\"/><rect width=\"6\" height=\"6\" x=\"2\" y=\"16\" rx=\"1\"/><rect width=\"6\" height=\"6\" x=\"9\" y=\"2\" rx=\"1\"/><path d=\"M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3m-7-4V8\"/></g>",
@@ -138,7 +141,7 @@ function link(tree) {
   const graph = app.rootGraph;
   graph.extra ||= {};
   graph.extra[MARK] = { tree: tree.id };
-  activeWorkflow()?.changeTracker?.checkState();
+  track(activeWorkflow());
 }
 
 const ZERO = "00000000-0000-0000-0000-000000000000";
@@ -347,7 +350,7 @@ async function continueFrom(tree, version, result) {
   if (activeWorkflow()) cursors.set(activeWorkflow(), cursor);
   tree.cursor = cursor;
   const missing = result ? restoreSeeds(result.seeds, choice !== "random") : 0;
-  activeWorkflow()?.changeTracker?.checkState();
+  track(activeWorkflow());
   current = tree;
   save(tree); render();
   if (missing) toast("warn", "Check the seed", `${missing} seed value(s) could not be restored (custom seed control or nested subgraph).`);
@@ -374,7 +377,7 @@ function applyValues(tree, version, result) {
   tree.cursor = cursor;
   if (result && { "New seed": 1 }[setting(SET_SEED)]) restoreSeeds(result.seeds, false);
   app.rootGraph.setDirtyCanvas?.(true, true);
-  activeWorkflow()?.changeTracker?.checkState();
+  track(activeWorkflow());
   save(tree); render();
   toast(changed ? "success" : "info", `Values of ${label(version)} applied`,
     `${changed ? `${changed} value${changed === 1 ? "" : "s"} changed` : "The canvas already had these values"}${missing ? `, ${missing} node${missing === 1 ? " is" : "s are"} not on this canvas` : ""}. Ctrl+Z undoes it.`);
@@ -399,7 +402,7 @@ async function restoreHere(tree, version, result, quiet = false) {
   cursors.set(tab, cursor);
   tree.cursor = cursor; tree.pending = null;
   if (result && { "New seed": 1 }[setting(SET_SEED)]) restoreSeeds(result.seeds, false);
-  tab.changeTracker?.checkState();
+  track(tab);
   save(tree); render();
   if (!quiet) toast("success", `Restored ${label(version)}`, kept ? `Your edits that were never run are kept as ${kept}.` : "The canvas you had is already saved in the tree.");
 }
@@ -834,6 +837,7 @@ function card(tree, v, cursorId) {
   const head = el("div", { class: "nkd-br-head" }, name, deltas(v),
     v.results.length > 1 ? el("span", { class: "nkd-br-count", title: `${v.results.length} results` }, `×${v.results.length}`) : null,
     busy ? el("span", { class: "nkd-br-state spin", title: "Generating" }, pi("loader-circle")) : failed ? el("span", { class: "nkd-br-state err", title: "A run failed" }, pi("triangle-alert")) : null,
+    v.agent ? mark("bot", `Changed by an agent: ${v.reason || "no reason given"}`) : null,
     v.external ? mark(v.proposal ? "copy" : "pencil", v.proposal ? `Proposal: ${v.file}` : `Changed outside the canvas: ${v.file}`) : null,
     isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : isCur ? el("span", { class: "nkd-br-now", title: "Where the canvas is", role: "img", "aria-label": "Where the canvas is" }) : null,
     el("button", { type: "button", class: "nkd-br-icon star", "aria-label": `Restore ${label(v)} on this canvas`, title: "Replace this canvas with this version",
@@ -1205,6 +1209,178 @@ const CSS = `
 @media (prefers-reduced-motion:reduce){.nkd-br-state.spin .nkd-br-svg,.nkd-br-th.running span,.nkd-br-th.queued span{animation:none}}
 `;
 
+/* ---------------- agent channel ---------------- */
+
+// A local agent can ask the open page to change widgets and node modes (see agent_routes.py). The canvas is
+// never changed behind your back: unsaved edits are asked about first, and every change is kept as a version.
+
+const MODE = { active: 0, mute: 2, bypass: 4 };
+const fileOf = (tab) => String(tab.path).replace(/^workflows\//, "").split("/").pop().replace(/\.json$/i, "");
+const bare = (s) => String(s).replace(/^workflows\//, "").replace(/\.json$/i, "").toLowerCase();
+
+function findTab(name) {
+  const want = bare(name), tabs = app.extensionManager.workflow?.openWorkflows || [];
+  const exact = tabs.find((w) => bare(w.path) === want);
+  if (exact) return exact;
+  const same = tabs.filter((w) => bare(w.path).split("/").pop() === want.split("/").pop());
+  return same.length === 1 ? same[0] : null;
+}
+
+// Apply what an agent asked for, in order: values, modes, and adding, connecting and removing nodes. A node
+// the agent adds can be named (`ref`) and used by later changes of the same request. A combo value the page does
+// not know yet (a file just copied into input/) gets one refresh of the node definitions, what the R key does,
+// before it counts as unknown. Changes that cannot be applied are skipped with the reason, and the rest go on.
+async function applyChanges(changes) {
+  const applied = [], skipped = [], refs = new Map(), shelf = new Map(), later = [], unknown = [];
+  const find = (x) => (typeof x === "string" && refs.has(x) ? refs.get(x) : nodeByExecId(x));
+  const name = (n) => n?.title || n?.type;
+  const setWidget = (node, widget, value) => {
+    const w = node.widgets?.find((x) => x.name === widget);
+    if (!w) return { why: "widget not found" };
+    let v = value;
+    if (typeof w.value === "number") { v = Number(v); if (!Number.isFinite(v)) return { why: "not a number" }; }
+    else if (typeof w.value === "boolean") v = v === true || v === "true";
+    else v = String(v);
+    if (Array.isArray(w.options?.values) && !w.options.values.includes(v)) return { why: "not one of the options", combo: true };
+    w.value = v; w.callback?.(v);
+    return {};
+  };
+  // New nodes go in a column under the node they are near, or at the position the agent gave.
+  const place = (node, c) => {
+    const near = c.near != null ? find(c.near) : null;
+    if (c.pos) node.pos = c.pos;
+    else if (near) {
+      const y = shelf.get(near.id) ?? near.pos[1] + near.size[1] + 30;
+      node.pos = [near.pos[0], y];
+      shelf.set(near.id, y + node.size[1] + 30);
+    }
+  };
+  for (const c of changes) {
+    if (c.add) {
+      const node = LiteGraph.createNode(c.add);
+      if (!node) { skipped.push({ ...c, why: "unknown node type" }); continue; }
+      if (c.title) node.title = c.title;
+      app.rootGraph.add(node);
+      place(node, c);
+      if (c.ref) refs.set(c.ref, node);
+      for (const [widget, value] of Object.entries(c.widgets || {})) {
+        const r = setWidget(node, widget, value);
+        if (r.combo) later.push({ node, widget, value, c }); else if (r.why) skipped.push({ add: c.add, widget, why: r.why });
+      }
+      applied.push({ add: c.add, ref: c.ref, id: node.id, title: name(node) });
+    } else if (c.connect) {
+      const { from: f, output, to: t, input } = c.connect, from = find(f), to = find(t);
+      if (!from || !to) { skipped.push({ ...c, why: "node not found" }); continue; }
+      const oi = from.findOutputSlot?.(output) ?? -1, ii = to.findInputSlot?.(input) ?? -1;
+      if (oi < 0) { skipped.push({ ...c, why: "output not found" }); continue; }
+      if (ii < 0) { skipped.push({ ...c, why: "input not found" }); continue; }
+      if (!from.connect(oi, to, ii)) { skipped.push({ ...c, why: "the types do not match" }); continue; }
+      applied.push({ connect: `${name(from)}.${output} to ${name(to)}.${input}` });
+    } else if (c.disconnect) {
+      const to = find(c.disconnect.to), ii = to?.findInputSlot?.(c.disconnect.input) ?? -1;
+      if (!to || ii < 0) { skipped.push({ ...c, why: to ? "input not found" : "node not found" }); continue; }
+      to.disconnectInput(ii);
+      applied.push({ disconnect: `${name(to)}.${c.disconnect.input}` });
+    } else if (c.remove != null) {
+      const node = find(c.remove);
+      if (!node) { skipped.push({ ...c, why: "node not found" }); continue; }
+      app.rootGraph.remove(node);
+      applied.push({ remove: name(node) });
+    } else {
+      const node = find(c.node);
+      if (!node) { skipped.push({ ...c, why: "node not found" }); continue; }
+      if (c.mode) { node.mode = MODE[c.mode]; applied.push({ node: c.node, title: name(node), mode: c.mode }); continue; }
+      const r = setWidget(node, c.widget, c.value);
+      if (r.combo) unknown.push({ node, widget: c.widget, value: c.value, c });
+      else if (r.why) skipped.push({ ...c, why: r.why });
+      else applied.push({ node: c.node, title: name(node), widget: c.widget });
+    }
+  }
+  const retry = [...unknown, ...later];
+  if (retry.length) {
+    await app.refreshComboInNodes?.().catch(() => {});
+    for (const { node, widget, value, c } of retry) {
+      const r = setWidget(node, widget, value);
+      if (r.why) skipped.push(c.add ? { add: c.add, widget, why: r.why } : { ...c, why: r.why });
+      else if (!c.add) applied.push({ node: c.node, title: name(node), widget });
+    }
+  }
+  return { applied, skipped, ids: Object.fromEntries([...refs].map(([k, n]) => [k, n.id])) };
+}
+
+const graphNow = async () => { try { return await app.graphToPrompt(); } catch { return { workflow: app.rootGraph.serialize(), output: {} }; } };
+
+function confirmAgent(d) {
+  return new Promise((resolve) => {
+    const dlg = dialog("An agent wants to change this workflow");
+    let choice = null;
+    dlg.el.addEventListener("close", () => resolve(choice));
+    const say = (c) => {
+      if (c.add) return ["Add node", `${c.add}${c.title ? `, “${c.title}”` : ""}`];
+      if (c.connect) return ["Connect", `${c.connect.from}.${c.connect.output} to ${c.connect.to}.${c.connect.input}`];
+      if (c.disconnect) return ["Disconnect", `${c.disconnect.to}.${c.disconnect.input}`];
+      if (c.remove != null) return ["Remove node", String(c.remove)];
+      const n = nodeByExecId(c.node);
+      return [n?.title || n?.type || `node ${c.node}`, c.mode ? `mode: ${c.mode}` : `${c.widget}: ${String(c.value).slice(0, 80)}`];
+    };
+    const lines = d.changes.slice(0, 8).map((c) => el("li", {}, el("span", { class: "k" }, say(c)[0]), el("span", { class: "v" }, say(c)[1])));
+    dlg.body.append(el("p", {}, `“${d.workflow}” has edits you have not saved.${d.reason ? ` Reason: ${d.reason}` : ""}`),
+      el("ul", { class: "nkd-br-chg" }, lines, d.changes.length > 8 ? el("li", { class: "more" }, `+${d.changes.length - 8} more`) : null));
+    const pick = (v) => () => { choice = v; dlg.close(); };
+    dlg.foot.append(el("button", { type: "button", class: "nkd-br-btn", onclick: () => dlg.close() }, "Decline"),
+      el("button", { type: "button", class: "nkd-br-btn", onclick: pick("tab") }, "Apply in a new tab"),
+      el("button", { type: "button", class: "nkd-br-btn primary", onclick: pick("here") }, "Apply here"));
+  });
+}
+
+// A copy of the open canvas in a new tab, so the agent's change does not touch what you have not saved.
+async function openCopy(tab) {
+  const wf = app.extensionManager.workflow;
+  if (!wf?.createTemporary) throw Error("This ComfyUI cannot open a new tab.");
+  const data = app.rootGraph.serialize();
+  muteSync = true;
+  try { await app.loadGraphData(data, true, true, wf.createTemporary(`${fileOf(tab)} (agent).json`, data)); } finally { muteSync = false; }
+  await syncActive();
+}
+
+async function handleAgent(d) {
+  const tab = findTab(d.workflow);
+  if (!tab) return { status: "not_open", message: `“${d.workflow}” is not open in ComfyUI. Edit the file instead, or ask the user to open it.` };
+  if (tab !== activeWorkflow()) return { status: "not_active", message: `“${d.workflow}” is open in a background tab. Ask the user to switch to it.` };
+  let where = "here";
+  if (tab.isModified) {
+    where = await confirmAgent(d);
+    if (!where) return { status: "rejected", message: "The user declined the change." };
+  }
+  if (where === "tab") await openCopy(tab);
+  const live = activeWorkflow();
+  let tree = current;
+  if (!tree) {
+    tree = newTree((live.filename || "Untitled").replace(/\.json$/i, ""));
+    trees.set(tree.id, tree); link(tree); current = tree; remember(tree, live, app.rootGraph.id);
+  }
+  const marked = (wf) => ({ ...wf, extra: { ...wf.extra, [MARK]: { tree: tree.id } } });
+  const before = await graphNow();
+  if (before.workflow.nodes?.length && !isRecorded(tree, before.workflow))   // what the canvas had, so the change can be undone
+    addSnapshot(tree, { from: cursors.get(live) ?? tree.cursor ?? null, prompt: before.output, workflow: marked(before.workflow), name: "Before an agent change" });
+  const { applied, skipped, ids } = await applyChanges(d.changes);
+  if (!applied.length) { save(tree); render(); return { status: "rejected", applied, skipped, message: "None of the changes could be applied." }; }
+  app.rootGraph.setDirtyCanvas?.(true, true);
+  track(live);
+  const after = await graphNow();
+  const v = addAgent(tree, { from: cursors.get(live) ?? tree.cursor ?? null, prompt: after.output, workflow: marked(after.workflow), reason: d.reason });
+  cursors.set(live, v.id); tree.cursor = v.id; tree.pending = null;
+  save(tree); render();
+  toast("info", `An agent changed “${fileOf(tab)}”`, `${applied.length} change${applied.length === 1 ? "" : "s"}${d.reason ? `: ${d.reason}` : ""}. It is saved as ${v.no}.`);
+  return { status: "applied", applied, skipped, ids, version: label(v), where };
+}
+
+async function onAgent(d) {
+  let answer;
+  try { answer = await handleAgent(d); } catch (e) { console.error("[NKD Branches]", e); answer = { status: "error", message: e.message || String(e) }; }
+  await api.fetchApi(`/nkd-branches/agent/${d.id}/result`, { method: "POST", body: JSON.stringify(answer) });
+}
+
 /* ---------------- structure and outside changes ---------------- */
 
 let shape = null, quick = null;      // node fingerprint of the canvas, and a cheap check that something moved
@@ -1323,6 +1499,7 @@ app.registerExtension({
     for (const name of ["execution_start", "executed", "execution_success", "execution_error", "execution_interrupted"])
       api.addEventListener(name, (e) => onEvent(name, e));
     setInterval(() => { if (current && root?.isConnected) render(); }, 60000); // relative times
+    api.addEventListener("nkd_branches.agent", (e) => void onAgent(e.detail).catch(fail));
     setInterval(() => watchShape().catch(fail), 1500);
     setInterval(() => { if (!muteSync && signature() !== seen) void syncActive().catch(fail); }, 400);
     setInterval(() => watchFiles().catch((e) => console.warn("[NKD Branches]", e)), 5000);

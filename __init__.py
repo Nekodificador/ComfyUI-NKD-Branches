@@ -1,3 +1,5 @@
+from . import agent_routes  # noqa: F401  (registers the routes)
+
 WEB_DIRECTORY = "./js"
 NODE_CLASS_MAPPINGS = {}
 NODE_DISPLAY_NAME_MAPPINGS = {}

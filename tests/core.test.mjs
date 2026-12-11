@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -350,5 +350,18 @@ test("splitTree can leave some workflows in the original tree", () => {
   assert.equal(created[0].forkedFrom.tree, kept.id);
   assert.equal(kept.versions.find((v) => v.id === kept.main).no, "main 1");        // a left-behind version does not become head
   for (const x of [kept, ...created]) validateTree(x);                              // nothing points at a moved version
+});
+
+test("addAgent keeps an agent's change as a version with its reason and diff", () => {
+  const t = newTree();
+  const a = mk(t, null, "a, plain");
+  const v = addAgent(t, { from: a.result.id, prompt: prompt("a, detail", 1), workflow: wf, reason: "Make the prompt more specific" });
+  assert.equal(v.agent, true);
+  assert.equal(v.name, "Agent: Make the prompt more specific");
+  assert.equal(v.parent, a.version.id);
+  assert.deepEqual(v.changes.map((c) => c.key), ["text"]);
+  assert.equal(t.main, v.id);                                           // the canvas goes on from it, on main
+  assert.equal(addAgent(t, { from: v.id, prompt: prompt("x", 1), workflow: wf, reason: "y".repeat(100) }).name.length, 7 + 60);
+  validateTree(t);
 });
 

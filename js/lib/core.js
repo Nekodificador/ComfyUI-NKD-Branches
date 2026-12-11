@@ -420,6 +420,13 @@ export function addSnapshot(tree, { from, prompt, workflow, name, now = Date.now
   return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name, extra: {} });
 }
 
+// What an agent changed on the open canvas, with the reason it gave, kept as a version so it can be compared and undone.
+export function addAgent(tree, { from, prompt, workflow, reason, now = Date.now() }) {
+  const base = origin(tree, from) || (tree.versions.length ? { version: tree.versions.at(-1), result: null } : null);
+  const why = (reason || "").trim();
+  return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name: `Agent${why ? `: ${why.length > 60 ? `${why.slice(0, 59)}…` : why}` : ""}`, extra: { agent: true, reason: why } });
+}
+
 // A workflow file changed on disk (an agent, another editor, a proposal copy): keep it as a version.
 export function addExternal(tree, { from, prompt, workflow, file, proposal, now = Date.now() }) {
   const base = origin(tree, from) || (tree.versions.length ? { version: tree.versions.at(-1), result: null } : null);

@@ -29,6 +29,39 @@ Open the **Branches** tab in the sidebar (tree icon) and run your workflow.
 
 To keep the panel on the right, use ComfyUI's own setting: Settings → Appearance → Sidebar location.
 
+## Changes from an agent
+
+A local agent (Claude Code, a script) can change the workflow you have open without touching its file, and you see it on the canvas straight away:
+
+```
+curl -X POST http://127.0.0.1:8188/nkd-branches/agent -H "Content-Type: application/json" -d '{
+  "workflow": "My Workflow.json",
+  "reason": "Make the prompt more specific",
+  "changes": [
+    {"node": 14, "widget": "text", "value": "…"},
+    {"node": 15, "mode": "bypass"}
+  ]
+}'
+```
+
+- A request can also add, connect and remove nodes. A new node can be named with `ref` so the next changes of the same request use it, and the answer returns its real id in `ids`:
+
+  ```
+  {"add": "LoadImage", "ref": "ref1", "title": "Reference 1", "near": 12, "widgets": {"image": "a.jpg"}}
+  {"connect": {"from": "ref1", "output": "IMAGE", "to": 20, "input": "images.image_4"}}
+  {"disconnect": {"to": 20, "input": "images.image_4"}}
+  {"remove": 30}
+  ```
+
+  Slots are found by name. A node that grows its inputs as you connect them (`images.image_4`, then `images.image_5`) can be connected in order in one request. New nodes go in a column under the node given in `near`, or at `pos` (`[x, y]`). A change that cannot be applied (unknown node type, input not found, types that do not match) is skipped with its reason and the rest go on; one Ctrl+Z undoes the whole request.
+- A change is a widget value (`node`, `widget`, `value`) or a node mode (`node`, `mode`: `active`, `mute` or `bypass`). A node inside a subgraph is `"5:12"`.
+- A file the agent has just copied into `input/` is accepted: if a combo value is not in the list the page already has, it refreshes the node definitions once (what the R key does) before skipping it as `not one of the options`.
+- The page answers with what was applied and what was skipped and why (`applied`, `skipped`, `version`). Other answers: `not_open` (the workflow is not open), `not_active` (it is open in a background tab), `rejected`, `pending` (waiting for you) and `no_page` (ComfyUI is not open in a browser). `GET /nkd-branches/agent/<id>` reads an answer later.
+- Every change is kept as a version named `Agent: <reason>`, with its diff and a small robot mark, so you can compare it and go back with **Restore here**. If the canvas had edits that were never run, they are kept first as `Before an agent change`.
+- If the tab has **unsaved edits**, nothing is applied until you choose: apply here, apply in a copy of the canvas in a new tab, or decline.
+- The change lands on the canvas and in the tab's history, so saving the workflow keeps it. Editing the file on disk instead is still detected, but the open canvas does not change by itself.
+- Requests from other websites are refused. Any program on your computer can still send them, so use it only on a machine you trust, and keep one ComfyUI page open.
+
 ## How it is stored
 
 Trees live in ComfyUI's user data (`user/default/nkd-branches/`): one JSON per tree, an index, and WebP thumbnails in `thumbs/`. A workflow knows its tree through a small marker saved inside the workflow (`extra.nkd_branches`), so renaming or moving the file keeps the link. Nothing is sent anywhere; there is no Python backend.
