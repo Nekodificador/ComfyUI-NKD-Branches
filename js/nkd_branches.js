@@ -4,7 +4,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.10.0";
+const REV = "0.10.1";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -162,6 +162,11 @@ async function findLinked(tab, graphId) {
   return hit ? await loadTree(hit[0]) : null;
 }
 
+// Which workflow the canvas shows: the tab, the graph and the tree its marker names. When it changes (a tab
+// switch, a load), the panel follows. Loading does not tell us when the tab has settled, so we look.
+let seen = "";
+const signature = () => `${activeWorkflow()?.path ?? ""}|${app.rootGraph?.id ?? ""}|${markerOf(app.rootGraph)?.tree ?? ""}`;
+
 async function syncActive() {
   const graph = app.rootGraph, tab = activeWorkflow(), mark = markerOf(graph);
   state = { loading: !!mark?.tree && !trees.has(mark.tree), error: "" };
@@ -182,6 +187,7 @@ async function syncActive() {
   }
   if (tree) remember(tree, tab, graph?.id);
   current = tree;
+  seen = signature();
   render();
 }
 
@@ -1318,12 +1324,12 @@ app.registerExtension({
       api.addEventListener(name, (e) => onEvent(name, e));
     setInterval(() => { if (current && root?.isConnected) render(); }, 60000); // relative times
     setInterval(() => watchShape().catch(fail), 1500);
+    setInterval(() => { if (!muteSync && signature() !== seen) void syncActive().catch(fail); }, 400);
     setInterval(() => watchFiles().catch((e) => console.warn("[NKD Branches]", e)), 5000);
     await syncActive();
     resetShape();
   },
   afterConfigureGraph() {
-    resetShape();
-    if (root && !muteSync) void syncActive().catch(fail);
+    resetShape();   // the panel follows on its own: the active tab is not the new one yet at this point
   },
 });
