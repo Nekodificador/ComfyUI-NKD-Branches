@@ -116,10 +116,17 @@ export const shapeOf = (workflow) => nodeList(workflow).map((n) => `${n.key}:${n
 const shapeKey = (v) => v.shape ?? shapeOf(v.workflow);
 
 // Fingerprint of everything the user sets in a saved workflow (no positions, sizes or UI state).
-export function workflowKey(workflow) {
+// `loose` ignores seeds and their "control after generate", so a canvas that only moved on to the next seed
+// still matches the version it came from.
+export function workflowKey(workflow, loose = false) {
   // The frontend takes widget values from widgets_values_named when a file has it, so both count; empty equals missing.
   const some = (v) => (v && Object.keys(v).length ? v : null);
-  const node = (n) => [n.id, n.type, n.mode ?? 0, some(n.widgets_values), some(n.widgets_values_named), (n.inputs || []).map((i) => i.link ?? null)];
+  const named = (n) => {
+    const m = some(n.widgets_values_named);
+    return m && loose ? Object.fromEntries(Object.entries(m).filter(([k]) => !SEED_KEYS.test(k) && !/control_after_generate$/.test(k))) : m;
+  };
+  const values = (n) => (loose && some(n.widgets_values_named) ? null : some(n.widgets_values));
+  const node = (n) => [n.id, n.type, n.mode ?? 0, values(n), named(n), (n.inputs || []).map((i) => i.link ?? null)];
   return JSON.stringify([(workflow?.nodes || []).map(node), workflow?.links ?? null,
     (workflow?.definitions?.subgraphs || []).map((g) => [g.id, (g.nodes || []).map(node), g.links ?? null])]);
 }
@@ -212,6 +219,18 @@ export function noteStructure(tree, { from, prompt, workflow, mode, now = Date.n
   tree.pending = version.id;
   if (mode === "checkpoints") tree.open = version.id;
   return { version, created: true };
+}
+
+// Is this canvas state already kept in the tree, as a version or as a run of one?
+export function isRecorded(tree, workflow) {
+  const key = workflowKey(workflow, true);
+  return tree.versions.some((v) => workflowKey(v.workflow, true) === key || v.results.some((r) => r.workflow && workflowKey(r.workflow, true) === key));
+}
+
+// Keep edits that were never run, so restoring another version cannot lose them.
+export function addSnapshot(tree, { from, prompt, workflow, name, now = Date.now() }) {
+  const base = origin(tree, from) || (tree.versions.length ? { version: tree.versions.at(-1), result: null } : null);
+  return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name, extra: {} });
 }
 
 // A workflow file changed on disk (an agent, another editor, a proposal copy): keep it as a version.

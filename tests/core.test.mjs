@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, lanes, activeBranches, validateTree, migrateV1, findResult, summarizeChanges, numberVersions, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, lanes, activeBranches, addSnapshot, isRecorded, validateTree, migrateV1, findResult, summarizeChanges, numberVersions, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -265,4 +265,20 @@ test("activeBranches picks the branches with the newest activity", () => {
   const v = (id, created, branch) => ({ id, created, branch });
   const act = activeBranches([v("a", 1, 1), v("b", 5, 2), v("c", 3, 3), v("d", 9, 1)]);
   assert.deepEqual([...act].sort(), [1, 2]);   // branch 1 was touched again at 9
+});
+
+test("workflowKey loose ignores seeds; isRecorded and addSnapshot keep unrun edits", () => {
+  const w = (seed, text) => ({ nodes: [{ id: 1, type: "K", widgets_values: [seed, "randomize", text], widgets_values_named: { seed, control_after_generate: "randomize", text }, inputs: [] }] });
+  assert.equal(workflowKey(w(1, "a"), true), workflowKey(w(2, "a"), true));
+  assert.notEqual(workflowKey(w(1, "a")), workflowKey(w(2, "a")));
+  assert.notEqual(workflowKey(w(1, "a"), true), workflowKey(w(1, "b"), true));
+  const t = newTree();
+  const a = placeRun(t, { from: null, mode: "automatic", prompt: prompt("a", 1), workflow: w(1, "a") });
+  assert.ok(isRecorded(t, w(9, "a")));             // only the seed moved on
+  assert.ok(!isRecorded(t, w(9, "typed, not run")));
+  const snap = addSnapshot(t, { from: a.result.id, prompt: prompt("typed", 9), workflow: w(9, "typed, not run"), name: "Before restoring 1.01" });
+  assert.equal(snap.parent, a.version.id);
+  assert.equal(snap.no, "1.02");
+  assert.ok(isRecorded(t, w(3, "typed, not run")));
+  validateTree(t);
 });

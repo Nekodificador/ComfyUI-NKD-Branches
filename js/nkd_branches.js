@@ -2,9 +2,9 @@
 // Rewrite of Branches v0.1.1 (MIT, Branches contributors); see LICENSE-Branches-MIT.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { addExternal, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, activeBranches, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
+import { addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, activeBranches, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.7.3";
+const REV = "0.8.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -366,6 +366,30 @@ function applyValues(tree, version, result) {
     `${changed ? `${changed} value${changed === 1 ? "" : "s"} changed` : "The canvas already had these values"}${missing ? `, ${missing} node${missing === 1 ? " is" : "s are"} not on this canvas` : ""}. Ctrl+Z undoes it.`);
 }
 
+// Replace the open canvas with a version, nodes included. Edits that were never run are kept as a version first,
+// (loading a graph clears the canvas undo history, so that copy is the way back).
+async function restoreHere(tree, version, result) {
+  const tab = activeWorkflow();
+  if (!tab) return;
+  let kept = "";
+  let now;
+  try { now = await app.graphToPrompt(); } catch { now = { workflow: app.rootGraph.serialize(), output: {} }; }
+  if (now.workflow.nodes?.length && !isRecorded(tree, now.workflow)) {
+    const workflow = { ...now.workflow, extra: { ...now.workflow.extra, [MARK]: { tree: tree.id } } };
+    kept = addSnapshot(tree, { from: cursors.get(tab) ?? tree.cursor ?? null, prompt: now.output, workflow, name: `Before restoring ${version.no}` }).no;
+  }
+  const data = structuredClone(workflowOf(version, result));
+  data.extra = { ...data.extra, [MARK]: { tree: tree.id } };
+  await app.loadGraphData(data, true, false, tab);
+  const cursor = result?.id ?? version.id;
+  cursors.set(tab, cursor);
+  tree.cursor = cursor; tree.pending = null;
+  if (result && { "New seed": 1 }[setting(SET_SEED)]) restoreSeeds(result.seeds, false);
+  tab.changeTracker?.checkState();
+  save(tree); render();
+  toast("success", `Restored ${label(version)}`, kept ? `Your edits that were never run are kept as ${kept}.` : "The canvas you had is already saved in the tree.");
+}
+
 function saveCheckpoint(tree, version) {
   tree.open = null;
   save(tree); render();
@@ -659,8 +683,8 @@ function card(tree, v, cursorId) {
     busy ? el("span", { class: "nkd-br-state spin", title: "Generating" }, pi("loader-circle")) : failed ? el("span", { class: "nkd-br-state err", title: "A run failed" }, pi("triangle-alert")) : null,
     v.external ? mark(v.proposal ? "copy" : "pencil", v.proposal ? `Proposal: ${v.file}` : `Changed outside the canvas: ${v.file}`) : null,
     isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : isCur ? el("span", { class: "nkd-br-now", title: "Where the canvas is", role: "img", "aria-label": "Where the canvas is" }) : null,
-    el("button", { type: "button", class: "nkd-br-icon star", "aria-label": `Bring the values of ${label(v)} back to the canvas`, title: "Bring these values back to this canvas (Ctrl+Z undoes it)",
-      onclick: (e) => { e.stopPropagation(); applyValues(tree, v, r); } }, pi("undo-2")),
+    el("button", { type: "button", class: "nkd-br-icon star", "aria-label": `Restore ${label(v)} on this canvas`, title: "Replace this canvas with this version",
+      onclick: (e) => { e.stopPropagation(); restoreHere(tree, v, r).catch(fail); } }, pi("history")),
     el("button", { type: "button", class: `nkd-br-icon star${v.favorite ? " on" : ""}`, "aria-pressed": String(v.favorite), "aria-label": v.favorite ? "Remove from favorites" : "Add to favorites",
       onclick: (e) => { e.stopPropagation(); v.favorite = !v.favorite; save(tree); render(); } }, pi("star", v.favorite)));
   head.addEventListener("mouseenter", () => { if (!isExp) showPop(v, c); });
@@ -682,8 +706,9 @@ function card(tree, v, cursorId) {
       : v.external ? `${v.proposal ? "Proposal" : "Changed outside the canvas"}: ${v.file}` : "No generation yet"));
     c.append(el("div", { class: "nkd-br-actions" },
       isOpen ? el("button", { type: "button", class: "nkd-br-btn warn", onclick: (e) => { e.stopPropagation(); saveCheckpoint(tree, v); } }, pi("bookmark"), "Save checkpoint") : null,
-      el("button", { type: "button", class: "nkd-br-btn primary", onclick: (e) => { e.stopPropagation(); continueFrom(tree, v, r).catch(fail); } }, pi("external-link"), "Continue from here"),
-      el("button", { type: "button", class: "nkd-br-btn", title: "Put these values on this canvas instead of opening a new tab", onclick: (e) => { e.stopPropagation(); applyValues(tree, v, r); } }, pi("undo-2"), "Apply values"),
+      el("button", { type: "button", class: "nkd-br-btn primary", title: "Replace this canvas with the version, nodes included. What you had is kept.", onclick: (e) => { e.stopPropagation(); restoreHere(tree, v, r).catch(fail); } }, pi("history"), "Restore here"),
+      el("button", { type: "button", class: "nkd-br-btn", title: "Keep this canvas and open the version in a new tab", onclick: (e) => { e.stopPropagation(); continueFrom(tree, v, r).catch(fail); } }, pi("external-link"), "Open in new tab"),
+      el("button", { type: "button", class: "nkd-br-btn", title: "Put only the values on this canvas; nodes stay as they are", onclick: (e) => { e.stopPropagation(); applyValues(tree, v, r); } }, pi("undo-2"), "Apply values"),
       el("button", { type: "button", class: "nkd-br-btn", disabled: r && r.status !== "complete", onclick: (e) => {
         e.stopPropagation();
         if (isA) compareA = null;
@@ -827,7 +852,7 @@ function paint() {
   else if (state.error) list.append(el("div", { class: "nkd-br-empty", role: "alert" }, pi("triangle-alert"), el("p", {}, "This history could not be opened."), el("p", { class: "small" }, state.error)));
   else if (!tree || !tree.versions.length) {
     list.append(el("div", { class: "nkd-br-empty" }, pi("git-branch"), el("p", {}, "Run this workflow to start its tree."),
-      el("p", { class: "small" }, "Each run is kept with its settings, seed and preview. Pick a result and press Continue from here to branch off in a new tab.")));
+      el("p", { class: "small" }, "Each run is kept with its settings, seed and preview. Pick a result and press Restore here to go back to it.")));
   } else {
     const cursorId = cursors.get(activeWorkflow()) ?? tree.cursor;
     const hist = el("div", { class: "nkd-br-history" }, document.createElementNS("http://www.w3.org/2000/svg", "svg"));
@@ -1090,7 +1115,7 @@ app.registerExtension({
     { id: SET_MODE, category: ["NKD", "Branches", "Versioning"], name: "Versioning", type: "combo", options: ["Automatic", "Checkpoints"], defaultValue: "Automatic",
       tooltip: "Automatic: any change except the seed creates a new version. Checkpoints: runs collect in an open checkpoint until you save it." },
     { id: SET_SEED, category: ["NKD", "Branches", "Seed"], name: "Seed when continuing", type: "combo", options: ["Ask", "Keep seed", "New seed"], defaultValue: "Ask",
-      tooltip: "What Continue from here does with the seed of the result you continue from." },
+      tooltip: "What Open in new tab does with the seed of the result you open." },
   ],
   async setup() {
     console.log(`[NKD Branches] rev ${REV}`);
