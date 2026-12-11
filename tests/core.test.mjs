@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -309,5 +309,46 @@ test("forkTree starts an independent workflow from a version and remembers where
   assert.equal(f.main, f.versions[0].id);
   assert.deepEqual(f.forkedFrom, { tree: t.id, name: "Base Workflow", version: b.version.id, no: "main 2" });
   validateTree(f);
+});
+
+test("splitTree gives each workflow its own tree, renumbered, remembering where it started", () => {
+  const t = newTree("Base Workflow");
+  const w = (id, ...types) => ({ id, nodes: types.map((type, i) => ({ id: i + 1, type, widgets_values: [] })) });
+  const a1 = mk(t, null, "a1", w("A", "K")), a2 = mk(t, a1.result.id, "a2", w("A", "K"));
+  const b1 = mk(t, a2.result.id, "b1", w("B", "K", "X")), b2 = mk(t, b1.result.id, "b2", w("B", "K", "X"));
+  const c1 = mk(t, b1.result.id, "c1", w("C", "K", "X", "Y"));       // another workflow that started from b1
+  t.cursor = c1.result.id;
+  assert.deepEqual(workflowGroups(t).map((g) => [g.id, g.versions.length]), [["A", 2], ["B", 2], ["C", 1]]);
+  const { kept, created } = splitTree(t, ["Base Workflow", "Detail", "Variant"]);
+  assert.equal(kept.versions.length, 2);
+  assert.deepEqual(kept.versions.map((v) => v.no), ["main 1", "main 2"]);
+  assert.equal(kept.main, a2.version.id);
+  assert.equal(created.length, 2);
+  const [portrait, sheet] = created;
+  assert.deepEqual([portrait.name, sheet.name], ["Detail", "Variant"]);
+  assert.deepEqual(portrait.versions.map((v) => v.no), ["main 1", "main 2"]);
+  assert.equal(portrait.versions[0].parent, null);
+  assert.deepEqual(portrait.forkedFrom, { tree: kept.id, name: "Base Workflow", version: a2.version.id, no: "main 2" });
+  assert.equal(sheet.forkedFrom.tree, portrait.id);                  // it started from a version that now lives in Portrait
+  assert.equal(sheet.forkedFrom.no, "main 1");
+  assert.equal(sheet.cursor, c1.result.id);                          // the canvas keeps its place
+  assert.deepEqual(kept.moved, { B: portrait.id, C: sheet.id });
+  assert.deepEqual(portrait.links.ids, ["B"]);
+  for (const x of [kept, ...created]) validateTree(x);
+  assert.throws(() => splitTree(kept));                             // one workflow left: nothing to split
+});
+
+test("splitTree can leave some workflows in the original tree", () => {
+  const t = newTree("Base");
+  const w = (id) => ({ id, nodes: [] });
+  const a = mk(t, null, "a", w("A")), b = mk(t, a.result.id, "b", w("B")), c = mk(t, b.result.id, "c", w("C"));
+  t.cursor = c.result.id;
+  const { kept, created } = splitTree(t, ["Base", "B tree", "C tree"], new Set([1]));   // B stays
+  assert.deepEqual(created.map((x) => x.name), ["C tree"]);
+  assert.equal(kept.versions.length, 2);
+  assert.deepEqual(kept.moved, { C: created[0].id });
+  assert.equal(created[0].forkedFrom.tree, kept.id);
+  assert.equal(kept.versions.find((v) => v.id === kept.main).no, "main 1");        // a left-behind version does not become head
+  for (const x of [kept, ...created]) validateTree(x);                              // nothing points at a moved version
 });
 

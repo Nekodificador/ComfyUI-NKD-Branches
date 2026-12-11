@@ -2,9 +2,9 @@
 // Rewrite of Branches v0.1.1 (MIT, Branches contributors); see LICENSE-Branches-MIT.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
+import { splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.9.1";
+const REV = "0.10.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -169,6 +169,12 @@ async function syncActive() {
   let tree = null;
   try { tree = mark?.tree ? await loadTree(mark.tree) : null; } catch (e) { state = { loading: false, error: e.message || String(e) }; current = null; render(); throw e; }
   state.loading = false;
+  // The id of the workflow file may differ from the graph's own id until the tab is settled: try both.
+  const gid = [graph?.id, tab?.activeState?.id, tab?.initialState?.id].find((id) => id && tree?.moved?.[id]), moved = gid && tree.moved[gid];
+  if (moved) {
+    tree = await loadTree(moved).catch(() => tree);
+    if (graph) (graph.extra ||= {})[MARK] = { tree: tree.id };
+  }
   if (!tree) {
     tree = await findLinked(tab, graph?.id);
     // Marker in memory only: opening a workflow must not mark it as modified.
@@ -648,6 +654,37 @@ async function forkAsNewWorkflow(tree, version, name, branch) {
   toast("success", `“${name}” created`, `It starts from ${version.no} of “${tree.name}”. Save it to keep the workflow file.`);
 }
 
+// One tree can hold several workflows (Save as keeps the history of the original). Each one gets its own tree.
+function splitDialog(tree) {
+  const groups = workflowGroups(tree), d = dialog("Split into separate workflows", true);
+  const when = (t) => new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  const inputs = groups.map((g, i) => el("input", { class: "nkd-br-field", value: i === 0 ? tree.name : `${tree.name} ${i + 1}`, "aria-label": `Name of workflow ${i + 1}` }));
+  const splits = groups.map((g, i) => el("input", { type: "checkbox", checked: true, disabled: i === 0, "aria-label": `Split workflow ${i + 1} off` }));
+  const picture = (g) => {
+    for (const v of [...g.versions].reverse()) for (const r of [...v.results].reverse()) { const img = bestImage(r); if (img) return el("img", { src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "", loading: "lazy" }); }
+    return el("span", { class: "none" }, "no image");
+  };
+  d.body.append(
+    el("p", {}, `This tree holds ${groups.length} workflows. Each one you leave ticked becomes a tree of its own, with its own history and its own main. The oldest stays here. A new workflow remembers which version it started from.`),
+    el("div", { class: "nkd-br-split" }, groups.map((g, i) => el("div", { class: "nkd-br-splitrow" },
+      el("div", { class: "pic" }, picture(g)),
+      el("div", { class: "info" }, inputs[i], el("small", {}, `${points(g.versions.length)}, ${when(g.versions[0].created)} to ${when(g.versions.at(-1).created)}${i === 0 ? ", stays in this tree" : ""}`)),
+      i === 0 ? null : el("label", { class: "nkd-br-check", title: "Leave it unticked to keep this workflow in the original tree" }, splits[i], "Split off")))));
+  d.foot.append(el("button", { type: "button", class: "nkd-br-btn", onclick: () => d.close() }, "Cancel"),
+    el("button", { type: "button", class: "nkd-br-btn primary", onclick: async () => {
+      d.close();
+      try {
+        // A copy first: the split rewrites this tree.
+        await store(`${DIR}/backups/${tree.id}-before-split.json`, JSON.stringify(tree));
+        const { kept, created } = splitTree(tree, inputs.map((x) => x.value.trim()), new Set(splits.flatMap((c, i) => (c.checked ? [] : [i]))));
+        for (const t of created) trees.set(t.id, t);
+        for (const t of [kept, ...created]) save(t);
+        render();
+        toast("success", `Split into ${created.length + 1} workflows`, `Each workflow opens on its own tree from now on. A copy of the original tree is in ${DIR}/backups.`);
+      } catch (e) { fail(e); }
+    } }, "Split"));
+}
+
 // The whole tree at once, like a git client: a drawing of main's line and the branches on the left, and one row
 // per point beside it (newest on top) with its name, branch tags, what changed and when.
 function openMap(tree) {
@@ -934,6 +971,7 @@ function paint() {
   const menu = el("details", { class: "nkd-br-menu" }, el("summary", { class: "nkd-br-icon", "aria-label": "Tree options", title: "Tree options" }, pi("ellipsis")),
     el("div", { class: "nkd-br-menulist", role: "menu" },
       el("button", { type: "button", role: "menuitem", onclick: () => linkOther().catch(fail) }, pi("link"), "Link to another tree…"),
+      tree && workflowGroups(tree).length > 1 ? el("button", { type: "button", role: "menuitem", onclick: () => splitDialog(tree) }, pi("git-branch"), "Split into separate workflows…") : null,
       el("button", { type: "button", role: "menuitem", onclick: startNewTree }, pi("plus"), "Start a new tree for this workflow"),
       el("hr"),
       el("button", { type: "button", role: "menuitem", disabled: !tree, onclick: () => tree && exportTree(tree).catch(fail) }, pi("download"), "Export JSON"),
@@ -1068,6 +1106,13 @@ const CSS = `
 .nkd-br-bhead .m{margin-left:0}
 .nkd-br-bhead .acts{margin-left:auto;display:flex}
 .nkd-br-bhead .nkd-br-icon,.nkd-br-branch .nkd-br-icon{width:24px;height:24px}
+.nkd-br-split{display:flex;flex-direction:column;gap:10px}
+.nkd-br-splitrow{display:flex;gap:12px;align-items:center}
+.nkd-br-splitrow .pic{flex:none;width:64px;height:64px;display:grid;place-items:center;overflow:hidden;border-radius:var(--radius-md);background:var(--secondary);color:var(--muted-foreground);font-size:var(--text-xs)}
+.nkd-br-splitrow .pic img{width:100%;height:100%;object-fit:cover}
+.nkd-br-splitrow .info{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.nkd-br-splitrow .nkd-br-check{flex:none}
+.nkd-br-splitrow small{color:var(--muted-foreground)}
 .nkd-br-fork{font-size:var(--text-xs);color:var(--muted-foreground)}
 .nkd-br-field{width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--input);color:var(--foreground);font:inherit}
 .nkd-br-field:focus{outline:none;border-color:var(--ring)}

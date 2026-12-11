@@ -251,6 +251,77 @@ export function promote(tree, branchId) {
   return { tip, replaced: lost.length };
 }
 
+/* ---- one tree per workflow ---- */
+
+const ZERO_ID = "00000000-0000-0000-0000-000000000000";
+
+// The workflows a tree holds, oldest first. A version knows its workflow by the id of the graph it was saved from.
+export function workflowGroups(tree) {
+  const by = new Map();
+  for (const v of [...tree.versions].sort((a, b) => a.created - b.created)) {
+    const id = v.workflow?.id && v.workflow.id !== ZERO_ID ? v.workflow.id : "";
+    (by.get(id) || by.set(id, []).get(id)).push(v);
+  }
+  return [...by].map(([id, versions]) => ({ id, versions }));
+}
+
+// Back to the shape of a tree from before named branches, so migrateBranches can lay it out again.
+function relabel(tree, names) {
+  const head = tree.cursor && (findVersion(tree, tree.cursor) || findResult(tree, tree.cursor)?.version);
+  if (!head) delete tree.cursor;
+  for (const k of ["model", "branches", "mainBranch", "main", "nextBranch", "pending", "open"]) delete tree[k];
+  tree.open = null;
+  migrateBranches(tree, names);
+}
+
+// Split a tree that mixes several workflows: the oldest stays, each other one becomes a tree of its own, with
+// its own history and its own main, as if it had been promoted. A tree that starts from a version of another
+// remembers it (`forkedFrom`). `names[i]` is the name of the i-th group, and groups listed in `skip` stay where
+// they are. Returns { kept, created }.
+export function splitTree(tree, names = [], skip = new Set()) {
+  const groups = workflowGroups(tree), moving = groups.map((g, i) => ({ g, i })).filter(({ i }) => i > 0 && !skip.has(i));
+  if (!moving.length) throw Error("There is nothing to split off.");
+  const old = new Map(Object.values(tree.branches).map((b) => [b.id, b.name === "main" ? "main (old)" : b.name]));
+  const owner = new Map();                                   // version id -> tree it ends up in
+  const created = moving.map(({ g, i }) => {
+    const t = newTree(names[i] || `${tree.name} ${i + 1}`);
+    t.created = g.versions[0].created; t.updated = g.versions.at(-1).created;
+    t.links = { paths: [], ids: g.id ? [g.id] : [] };
+    for (const v of g.versions) owner.set(v.id, t);
+    t.versions = g.versions;
+    return t;
+  });
+  const gone = new Set(created.flatMap((t) => t.versions.map((v) => v.id)));
+  const resolve = (t, id) => findVersion(t, id) || findResult(t, id)?.version;
+  const newest = (vs) => vs.reduce((a, b) => (b.created >= a.created ? b : a));
+  const cursorIn = (t) => (tree.cursor && resolve(t, tree.cursor) ? tree.cursor : undefined);
+  const cuts = new Map();                                    // new tree -> [parent versions it was cut from]
+  const byId = new Map(tree.versions.map((v) => [v.id, v]));
+  for (const t of created) {
+    const ids = new Set(t.versions.map((v) => v.id)), from = [];
+    for (const v of t.versions) if (v.parent && !ids.has(v.parent)) { from.push(byId.get(v.parent)); v.parent = null; }
+    cuts.set(t, from);
+    t.cursor = cursorIn(t) ?? newest(t.versions).id;
+    for (const k of ["model", "branches", "mainBranch", "main", "nextBranch"]) delete t[k];
+  }
+  tree.versions = tree.versions.filter((v) => !gone.has(v.id));
+  const left = new Set(tree.versions.map((v) => v.id));
+  for (const v of tree.versions) if (v.parent && !left.has(v.parent)) v.parent = null;   // left behind by a workflow that moved
+  if (names[0]?.trim()) tree.name = names[0].trim();
+  if (!tree.cursor || !resolve(tree, tree.cursor)) tree.cursor = newest(groups[0].versions).id;
+  if (tree.pending && !findVersion(tree, tree.pending)) tree.pending = null;
+  const names0 = old;
+  relabel(tree, names0);
+  for (const t of created) relabel(t, names0);
+  tree.moved = { ...(tree.moved || {}), ...Object.fromEntries(moving.map(({ g }, k) => [g.id, created[k].id]).filter(([id]) => id)) };
+  for (const t of created) {
+    const p = cuts.get(t).at(0);
+    if (p) { const home = owner.get(p.id) || tree; t.forkedFrom = { tree: home.id, name: home.name, version: p.id, no: p.no }; }
+  }
+  tree.updated = Date.now();
+  return { kept: tree, created };
+}
+
 // A new, independent tree (a new workflow) whose first version is a copy of `version`.
 export function forkTree(tree, version, name) {
   const t = newTree(name), copy = (x) => JSON.parse(JSON.stringify(x));
@@ -264,19 +335,19 @@ export function forkTree(tree, version, name) {
 
 // Trees from before named branches: main is the line that led to where the canvas is now, and every other
 // version goes to a branch of its old group, archived so the panel stays short.
-export function migrateBranches(tree) {
+export function migrateBranches(tree, names) {
   if (tree.model === 2) return tree;
   const vs = tree.versions;
   tree.model = 2; tree.branches = { 1: { id: 1, name: "main", state: "open" } }; tree.mainBranch = 1; tree.nextBranch = null; tree.main = null;
   if (!vs.length) return tree;
   const cur = tree.cursor && (findVersion(tree, tree.cursor) || findResult(tree, tree.cursor)?.version);
-  const head = cur || vs.reduce((a, b) => (b.created > a.created ? b : a)), line = ancestors(tree, head.id);
+  const head = cur || vs.reduce((a, b) => (b.created >= a.created ? b : a)), line = ancestors(tree, head.id);
   tree.main = head.id;
   const ids = new Map(), count = {};
   for (const v of [...vs].sort((a, b) => a.created - b.created)) {
     if (line.has(v.id)) v.branch = 1;
     else {
-      if (!ids.has(v.branch)) { const b = addBranch(tree, `branch-${v.branch}`, { state: "archived" }); ids.set(v.branch, b.id); }
+      if (!ids.has(v.branch)) { const b = addBranch(tree, names?.get(v.branch) || `branch-${v.branch}`, { state: "archived" }); ids.set(v.branch, b.id); }
       v.branch = ids.get(v.branch);
     }
     v.n = count[v.branch] = (count[v.branch] || 0) + 1;
