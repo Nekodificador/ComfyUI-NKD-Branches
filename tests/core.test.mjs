@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName, absorbIntoMain } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -210,7 +210,7 @@ test("workflowKey loose ignores seeds; isRecorded and addSnapshot keep unrun edi
   assert.ok(!isRecorded(t, w(9, "typed, not run")));
   const snap = addSnapshot(t, { from: a.result.id, prompt: prompt("typed", 9), workflow: w(9, "typed, not run"), name: "Before restoring 1.01" });
   assert.equal(snap.parent, a.version.id);
-  assert.equal(snap.no, "main 2");
+  assert.equal(snap.no, "v1.2");
   assert.ok(isRecorded(t, w(3, "typed, not run")));
   validateTree(t);
 });
@@ -220,13 +220,13 @@ const mk = (t, from, text, workflow = wf) => placeRun(t, { from, mode: "automati
 test("points join main; going on from a point that has a child opens a branch", () => {
   const t = newTree();
   const a = mk(t, null, "a"), b = mk(t, a.result.id, "b"), c = mk(t, b.result.id, "c");
-  assert.deepEqual([a, b, c].map((x) => x.version.no), ["main 1", "main 2", "main 3"]);
+  assert.deepEqual([a, b, c].map((x) => x.version.no), ["v1.1", "v1.2", "v1.3"]);
   assert.equal(t.main, c.version.id);
   const f = mk(t, a.result.id, "fork");                   // a already has a child
-  assert.equal(f.version.no, "from-main-1 1");              // named after where it started
+  assert.equal(f.version.no, "from-v1.1 1");              // named after where it started
   assert.equal(t.main, c.version.id);                      // main did not move
-  assert.equal(mk(t, f.result.id, "fork 2").version.no, "from-main-1 2");
-  assert.equal(mk(t, c.result.id, "d").version.no, "main 4");
+  assert.equal(mk(t, f.result.id, "fork 2").version.no, "from-v1.1 2");
+  assert.equal(mk(t, c.result.id, "d").version.no, "v1.4");
 });
 
 test("changing nodes saves a point on the same branch, it does not branch", () => {
@@ -234,7 +234,7 @@ test("changing nodes saves a point on the same branch, it does not branch", () =
   const base = withNodes("KSampler");
   const a = mk(t, null, "a", base);
   const s = noteStructure(t, { from: a.result.id, mode: "automatic", prompt: prompt("a", 1), workflow: withNodes("KSampler", "NewNode") });
-  assert.equal(s.version.no, "main 2");
+  assert.equal(s.version.no, "v1.2");
   assert.equal(t.main, s.version.id);
   noteStructure(t, { from: a.result.id, mode: "automatic", prompt: prompt("a", 1), workflow: base }); // undone
   assert.equal(t.versions.length, 1);
@@ -249,7 +249,7 @@ test("Start branch: the next point opens a named branch even from main's head", 
   assert.equal(h1.version.no, "hero 1");
   assert.equal(t.main, b.version.id);
   assert.equal(mk(t, h1.result.id, "hero 2 text").version.no, "hero 2");
-  assert.equal(mk(t, b.result.id, "back on main").version.no, "main 3");   // main's head keeps going on main
+  assert.equal(mk(t, b.result.id, "back on main").version.no, "v1.3");   // main's head keeps going on main
   renameBranch(t, h1.version.branch, "variant");
   assert.equal(h1.version.no, "variant 1");
   assert.deepEqual(branchList(t).filter((x) => x.active).map((x) => x.name), ["variant"]);
@@ -266,19 +266,24 @@ test("promote makes a branch main and keeps what main had since it forked", () =
   assert.deepEqual([b, c].map((x) => x.version.no), ["main (replaced) 1", "main (replaced) 2"]);
   assert.equal(t.branches[b.version.branch].state, "archived");
   assert.ok(lineage(t).has(h1.version.id) && !lineage(t).has(c.version.id));
-  assert.equal(mk(t, h2.result.id, "next").version.no, "main 2");          // work goes on on main
+  assert.deepEqual([h1, h2].map((x) => x.version.no), ["v2.1", "v2.2"]);  // the promoted points are release 2
+  assert.deepEqual([h1, h2].map((x) => x.version.was), ["hero 1", "hero 2"]); // and remember where they came from
+  assert.equal(r.absorbed.length, 2);
+  assert.equal(t.branches[h1.version.branch].name, "main");                    // the branch itself is gone
+  assert.ok(!Object.values(t.branches).some((x) => x.name === "hero"));
+  assert.equal(mk(t, h2.result.id, "next").version.no, "v2.3");           // work goes on on main, in the same release
   assert.throws(() => promote(t, t.mainBranch));
 });
 
 test("trees from before named branches: main is the line to where the canvas is", () => {
   const t = newTree();
   const v = (id, parent, created, name) => ({ id, parent, created, name, favorite: false, key: id, prompt: prompt(id, 1), workflow: wf, results: [], changes: [] });
-  for (const k of ["model", "branches", "mainBranch", "main", "nextBranch"]) delete t[k];
+  for (const k of ["model", "branches", "mainBranch", "main", "nextBranch", "namesV", "absorbV", "versioned", "major"]) delete t[k];
   t.versions.push(v("r", null, 1, "Version 1"), v("a", "r", 2, "Checkpoint 2"), v("b", "r", 3, "Hero shot"), v("c", "a", 4, "Version 4"));
   t.cursor = "c";
   validateTree(t);
   assert.equal(t.model, 2);
-  assert.deepEqual(t.versions.map((x) => x.no), ["main 1", "main 2", "old-1 1", "main 3"]);
+  assert.deepEqual(t.versions.map((x) => x.no), ["v1.1", "v1.2", "old-1 1", "v1.3"]);
   assert.deepEqual(t.versions.map((x) => x.name), ["", "", "Hero shot", ""]);
   assert.equal(t.main, "c");
   assert.equal(t.branches[t.versions[2].branch].state, "archived");
@@ -305,9 +310,9 @@ test("forkTree starts an independent workflow from a version and remembers where
   const f = forkTree(t, b.version, "Variant");
   assert.notEqual(f.id, t.id);
   assert.equal(f.versions.length, 1);
-  assert.equal(f.versions[0].no, "main 1");
+  assert.equal(f.versions[0].no, "v1.1");
   assert.equal(f.main, f.versions[0].id);
-  assert.deepEqual(f.forkedFrom, { tree: t.id, name: "Base Workflow", version: b.version.id, no: "main 2" });
+  assert.deepEqual(f.forkedFrom, { tree: t.id, name: "Base Workflow", version: b.version.id, no: "v1.2" });
   validateTree(f);
 });
 
@@ -321,16 +326,16 @@ test("splitTree gives each workflow its own tree, renumbered, remembering where 
   assert.deepEqual(workflowGroups(t).map((g) => [g.id, g.versions.length]), [["A", 2], ["B", 2], ["C", 1]]);
   const { kept, created } = splitTree(t, ["Base Workflow", "Detail", "Variant"]);
   assert.equal(kept.versions.length, 2);
-  assert.deepEqual(kept.versions.map((v) => v.no), ["main 1", "main 2"]);
+  assert.deepEqual(kept.versions.map((v) => v.no), ["v1.1", "v1.2"]);
   assert.equal(kept.main, a2.version.id);
   assert.equal(created.length, 2);
   const [portrait, sheet] = created;
   assert.deepEqual([portrait.name, sheet.name], ["Detail", "Variant"]);
-  assert.deepEqual(portrait.versions.map((v) => v.no), ["main 1", "main 2"]);
+  assert.deepEqual(portrait.versions.map((v) => v.no), ["v1.1", "v1.2"]);
   assert.equal(portrait.versions[0].parent, null);
-  assert.deepEqual(portrait.forkedFrom, { tree: kept.id, name: "Base Workflow", version: a2.version.id, no: "main 2" });
+  assert.deepEqual(portrait.forkedFrom, { tree: kept.id, name: "Base Workflow", version: a2.version.id, no: "v1.2" });
   assert.equal(sheet.forkedFrom.tree, portrait.id);                  // it started from a version that now lives in Portrait
-  assert.equal(sheet.forkedFrom.no, "main 1");
+  assert.equal(sheet.forkedFrom.no, "v1.1");
   assert.equal(sheet.cursor, c1.result.id);                          // the canvas keeps its place
   assert.deepEqual(kept.moved, { B: portrait.id, C: sheet.id });
   assert.deepEqual(portrait.links.ids, ["B"]);
@@ -348,7 +353,7 @@ test("splitTree can leave some workflows in the original tree", () => {
   assert.equal(kept.versions.length, 2);
   assert.deepEqual(kept.moved, { C: created[0].id });
   assert.equal(created[0].forkedFrom.tree, kept.id);
-  assert.equal(kept.versions.find((v) => v.id === kept.main).no, "main 1");        // a left-behind version does not become head
+  assert.equal(kept.versions.find((v) => v.id === kept.main).no, "v1.1");        // a left-behind version does not become head
   for (const x of [kept, ...created]) validateTree(x);                              // nothing points at a moved version
 });
 
@@ -369,11 +374,11 @@ test("branches are named after what started them", () => {
   const t = newTree();
   const a = mk(t, null, "a"), b = mk(t, a.result.id, "b");
   const f1 = mk(t, a.result.id, "fork one"), f2 = mk(t, a.result.id, "fork two");        // two forks from the same point
-  assert.deepEqual([f1, f2].map((x) => x.version.no), ["from-main-1 1", "from-main-1-2 1"]);
-  assert.equal(suggestBranchName(t, b.version), "from-main-2");
+  assert.deepEqual([f1, f2].map((x) => x.version.no), ["from-v1.1 1", "from-v1.1-2 1"]);
+  assert.equal(suggestBranchName(t, b.version), "from-v1.2");
   const ag = addAgent(t, { from: f1.result.id, prompt: prompt("agent", 1), workflow: wf, reason: "Add two reference images!" });
   assert.equal(ag.no, "add-two-reference-images 1");                                 // an agent away from main's head: its own line
-  assert.equal(addAgent(t, { from: b.result.id, prompt: prompt("agent 2", 1), workflow: wf, reason: "Tidy" }).no, "main 3");  // at main's head: main
+  assert.equal(addAgent(t, { from: b.result.id, prompt: prompt("agent 2", 1), workflow: wf, reason: "Tidy" }).no, "v1.3");  // at main's head: main
 });
 
 test("branches an earlier version called branch-N become old-N by age, once", () => {
@@ -388,5 +393,49 @@ test("branches an earlier version called branch-N become old-N by age, once", ()
   validateTree(t);
   assert.equal(f.version.no, "old-1 1");                                                 // not touched again
   assert.equal(t.branches[f.version.branch].name, "my-name");
+});
+
+test("a tree promoted by an earlier version gets its promoted points renumbered as main once", () => {
+  const t = newTree();
+  const a = mk(t, null, "a"), b = mk(t, a.result.id, "b");
+  startBranch(t, a.version, "hero");
+  const h1 = mk(t, a.result.id, "h1"), h2 = mk(t, h1.result.id, "h2");
+  t.main = h2.version.id;                                                        // what the old promote left: main moved, labels kept
+  b.version.branch = t.mainBranch; delete t.absorbV;
+  validateTree(t);
+  assert.deepEqual([h1, h2].map((x) => x.version.no), ["v2.1", "v2.2"]);     // a promotion is a new release
+  assert.equal(t.absorbV, 1);
+  assert.equal(absorbIntoMain(t).length, 0);                                     // nothing left to do
+});
+
+test("main's versions are releases: a promotion is a new major, everything else a new minor", () => {
+  const t = newTree();
+  const a = mk(t, null, "a"), b = mk(t, a.result.id, "b"), c = mk(t, b.result.id, "c");
+  assert.deepEqual([a, b, c].map((x) => x.version.no), ["v1.1", "v1.2", "v1.3"]);
+  startBranch(t, c.version, "hero");
+  const h1 = mk(t, c.result.id, "h1"), h2 = mk(t, h1.result.id, "h2");
+  assert.deepEqual([h1, h2].map((x) => x.version.no), ["hero 1", "hero 2"]);       // a branch is numbered by its own name
+  promote(t, h1.version.branch);
+  assert.deepEqual([h1, h2].map((x) => x.version.no), ["v2.1", "v2.2"]);
+  assert.equal(t.major, 2);
+  const d = mk(t, h2.result.id, "d");
+  assert.equal(d.version.no, "v2.3");
+  startBranch(t, d.version, "again");
+  const e = mk(t, d.result.id, "e"), f = mk(t, e.result.id, "f");
+  promote(t, e.version.branch);
+  assert.deepEqual([e, f].map((x) => x.version.no), ["v3.1", "v3.2"]);               // the next promotion is release 3
+  validateTree(t);
+});
+
+test("trees numbered main N get releases: v1.n, and a new major for each run of promoted points", () => {
+  const t = newTree();
+  const a = mk(t, null, "a"), b = mk(t, a.result.id, "b"), c = mk(t, b.result.id, "c"), d = mk(t, c.result.id, "d");
+  for (const x of [a, b, c, d]) { delete x.version.major; delete x.version.minor; x.version.no = `main ${x.version.n}`; }
+  c.version.was = "hero 1"; d.version.was = "hero 2";                              // came in by promotion
+  delete t.versioned; delete t.major;
+  validateTree(t);
+  assert.deepEqual([a, b, c, d].map((x) => x.version.no), ["v1.1", "v1.2", "v2.1", "v2.2"]);
+  assert.equal(t.major, 2);
+  assert.equal(mk(t, d.result.id, "e").version.no, "v2.3");
 });
 

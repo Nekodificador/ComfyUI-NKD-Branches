@@ -4,7 +4,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.12.1";
+const REV = "0.14.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -633,11 +633,12 @@ function promoteDialog(tree, b) {
   d.body.append(
     el("p", {}, `${b.off} point${b.off === 1 ? "" : "s"} on ${b.name} that main does not have. The latest is ${tip.no}.`),
     el("div", { class: "nkd-br-pick" },
-      choice("Make it main", `Main moves to ${tip.no}. What main made since this branch started is kept as “main (replaced)”.`, () => {
+      choice("Make it main", `Main moves to ${tip.no}, and the branch's ${b.off} point${b.off === 1 ? "" : "s"} become release v${(tree.major ?? 1) + 1}. What main made since the branch started is kept as “main (replaced)”.`, () => {
         d.close();
         const r = promote(tree, b.id);
         save(tree); render();
-        toast("success", `“${b.name}” is now main`, r.replaced ? `${r.replaced} point${r.replaced === 1 ? "" : "s"} main had since it started are kept as “main (replaced)”.` : "Main moved forward; nothing was replaced.");
+        const first = r.absorbed[0], last = r.absorbed.at(-1);
+        toast("success", `“${b.name}” is now main`, `${r.absorbed.length ? `Its points are now ${first.no}${last !== first ? ` to ${last.no}` : ""}. ` : ""}${r.replaced ? `${r.replaced} point${r.replaced === 1 ? "" : "s"} main had since it started are kept as “main (replaced)”.` : "Nothing was replaced."}`);
       }),
       choice("Create a new workflow", `A separate workflow starts from ${tip.no} and opens in a new tab. Main stays as it is.`, () => { d.close(); forkAsNewWorkflow(tree, tip, name.value.trim() || tree.name, b).catch(fail); })),
     el("label", { class: "nkd-br-fieldrow" }, el("span", {}, "Name, if you create a new workflow"), name));
@@ -837,6 +838,7 @@ function card(tree, v, cursorId) {
   const head = el("div", { class: "nkd-br-head" }, name, deltas(v),
     v.results.length > 1 ? el("span", { class: "nkd-br-count", title: `${v.results.length} results` }, `×${v.results.length}`) : null,
     busy ? el("span", { class: "nkd-br-state spin", title: "Generating" }, pi("loader-circle")) : failed ? el("span", { class: "nkd-br-state err", title: "A run failed" }, pi("triangle-alert")) : null,
+    v.was ? mark("git-merge", `Merged into main from ${v.was}`) : null,
     v.agent ? mark("bot", `Changed by an agent: ${v.reason || "no reason given"}`) : null,
     v.external ? mark(v.proposal ? "copy" : "pencil", v.proposal ? `Proposal: ${v.file}` : `Changed outside the canvas: ${v.file}`) : null,
     isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : isCur ? el("span", { class: "nkd-br-now", title: "Where the canvas is", role: "img", "aria-label": "Where the canvas is" }) : null,
@@ -896,6 +898,7 @@ function showPop(v, anchor) {
     el("div", { class: "t" }, label(v)),
     deltas(v),
     startsBranch(v),
+    v.was ? el("div", { class: "m" }, `Merged into main from ${v.was}`) : null,
     el("div", { class: "m" }, `${ago(v.created)}, ${v.results.length} result${v.results.length === 1 ? "" : "s"}${r ? `, ${STATUS[r.status] || r.status}` : ""}`),
     r?.seeds.length ? el("div", { class: "m mono" }, r.seeds.map((s) => `${s.key} ${s.value}`).join(", ")) : null,
     changeList(v),
