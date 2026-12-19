@@ -39,7 +39,7 @@ It asks first only when the canvas has unsaved edits. [How to connect an agent](
 
 - Everything stays on your computer, in ComfyUI's user folder.
 - Exported trees contain your prompts, model names, file names and thumbnails.
-- Previews are made for images only.
+- Images are not copied: a point shows its picture while the file is still in ComfyUI's output or temp folder.
 - Generate from one browser tab per tree: the last one to save wins.
 
 ## Credits

@@ -64,12 +64,14 @@ To move the panel to the right, use ComfyUI's own setting: Settings → Appearan
 
 ## How it is stored
 
-Trees live in ComfyUI's user data (`user/default/nkd-branches/`): one JSON per tree, an index, and WebP thumbnails in `thumbs/`. A workflow knows its tree through a small marker saved inside it (`extra.nkd_branches`), so renaming or moving the file keeps the link. Nothing is sent anywhere.
+Trees live in ComfyUI's user data (`user/default/nkd-branches/`): one JSON per tree and an index. Each point keeps the whole workflow, but what does not change between points is written only once, so a long history stays small. Trees from earlier versions are converted the next time they are saved; after that, an older copy of the pack cannot open them. A workflow knows its tree through a small marker saved inside it (`extra.nkd_branches`), so renaming or moving the file keeps the link. Nothing is sent anywhere.
+
+Images are not copied. The panel shows the files in ComfyUI's output folder, and previews while they are in the temp folder, which ComfyUI empties when it restarts. Use a Save Image node for the results you want to keep seeing. Thumbnails made by earlier versions stay in `thumbs/` and are still shown, and so are those of imported trees.
 
 ## Limits
 
 - Seeds are restored on `seed` and `noise_seed` widgets, also when a primitive feeds them or they sit inside a subgraph. Custom seed controls may need a manual check; the panel tells you when a seed could not be restored.
-- Previews are made for image outputs only.
+- Only images are shown, not video or audio.
 - Use one browser tab per tree while generating: the last write wins.
 
 ## Tests

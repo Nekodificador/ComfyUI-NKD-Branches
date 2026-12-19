@@ -2,9 +2,9 @@
 // Rewrite of Branches v0.1.1 (MIT, Branches contributors); see LICENSE-Branches-MIT.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, historyRows, describe, isLink, startBranch, renameBranch, promote, forkTree, lineage, ancestors, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
+import { packTree, readTree, readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, historyRows, describe, isLink, startBranch, renameBranch, promote, forkTree, lineage, ancestors, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.17.1";
+const REV = "0.19.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -34,7 +34,8 @@ const track = (tab) => { const ct = tab?.changeTracker; (ct?.captureCanvasState 
 const toast = (severity, summary, detail) => app.extensionManager.toast?.add({ severity, summary, detail, life: severity === "error" ? 8000 : 4000 });
 const fail = (e) => { console.error("[NKD Branches]", e); toast("error", "Branches", e.message || String(e)); };
 const thumbURL = (path) => api.apiURL(`/userdata/${encodeURIComponent(path)}`);
-const viewURL = (img) => api.apiURL(`/view?${new URLSearchParams({ filename: img.filename, subfolder: img.subfolder || "", type: img.type || "output" })}`);
+const fileQuery = (img) => new URLSearchParams({ filename: img.filename, subfolder: img.subfolder || "", type: img.type || "output" });
+const viewURL = (img) => api.apiURL(`/view?${fileQuery(img)}`);
 const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : new Date(t).toLocaleDateString(); };
 
 function el(tag, attrs = {}, ...kids) {
@@ -103,7 +104,7 @@ async function loadTree(id) {
   if (!/^[\da-f-]{36}$/i.test(id)) return null;
   const saved = await readSavedFile(`${DIR}/${id}.json`);
   if (!saved) return null;
-  const tree = validateTree(saved);
+  const tree = readTree(saved);
   trees.set(id, tree);
   void reconcile(tree).catch(fail);
   return tree;
@@ -120,7 +121,7 @@ function flush() {
   const batch = [...dirty];
   dirty.clear();
   flushing = flushing.then(async () => {
-    for (const t of batch) await store(`${DIR}/${t.id}.json`, JSON.stringify(t));
+    for (const t of batch) await store(`${DIR}/${t.id}.json`, packTree(t));
     const index = await readIndex();
     for (const t of batch) index[t.id] = { name: t.name, updated: t.updated || t.created, versions: t.versions.length, results: t.versions.reduce((n, v) => n + v.results.length, 0), paths: t.links?.paths || [], ids: t.links?.ids || [] };
     await store(`${DIR}/index.json`, JSON.stringify(index));
@@ -132,10 +133,9 @@ function flush() {
 }
 const readIndex = async () => (await readSavedFile(`${DIR}/index.json`)) ?? {};
 
-async function writeThumb(path, blob) { await store(path, blob); }
-
+// Only for exported trees, which travel without their images.
 async function makeThumb(img) {
-  const res = await api.fetchApi(`/view?${new URLSearchParams({ filename: img.filename, subfolder: img.subfolder || "", type: img.type || "output" })}`);
+  const res = await api.fetchApi(`/view?${fileQuery(img)}`);
   if (!res.ok) throw Error("preview unavailable");
   const bmp = await createImageBitmap(await res.blob());
   const s = Math.min(1, 320 / Math.max(bmp.width, bmp.height));
@@ -240,41 +240,37 @@ async function record(data, promptId, workflowTab) {
 
 const isPicture = (img) => /\.(png|jpe?g|webp|gif)$/i.test(img.filename);
 
+// Images are not copied: they are the files in output, or the previews in temp while ComfyUI keeps them.
+// (Trees from before 0.19 have thumbnails of their own, in `thumb`, and so have imported ones.)
+const gone = new Set();              // files that are no longer there
+const fileKey = (img) => `${img.type}/${img.subfolder}/${img.filename}`;
+
 // The result's picture: the last saved output, not an intermediate preview (masks, crops...).
 function bestImage(r) {
-  const imgs = r?.images || [], out = imgs.filter((i) => i.type === "output");
+  const imgs = (r?.images || []).filter((i) => i.thumb || !gone.has(fileKey(i))), out = imgs.filter((i) => i.type === "output");
   return out.findLast((i) => i.thumb) || out.at(-1) || imgs.findLast((i) => i.thumb) || imgs.at(-1);
 }
 
-async function thumbnail(result, img) {
-  try {
-    const path = `${DIR}/thumbs/${result.id}-${result.images.indexOf(img)}.webp`;
-    await writeThumb(path, await makeThumb(img));
-    img.thumb = path;
-  } catch { /* keep the reference to the original file */ }
+// An image at a small size: the thumbnail if it has one, else the original reduced by the server, else the original.
+function smallImage(img, props = {}, missing = (im) => im.remove()) {
+  const sources = [img.thumb && thumbURL(img.thumb), api.apiURL(`/nkd-branches/preview?${fileQuery(img)}`), viewURL(img)].filter(Boolean);
+  const im = el("img", { alt: "", loading: "lazy", ...props, src: sources.shift() });
+  im.onerror = async () => {
+    if (sources.length) { im.src = sources.shift(); return; }
+    im.onerror = null; missing(im);
+    const res = await fetch(viewURL(img), { method: "HEAD" }).catch(() => null);   // a server that is restarting is not a missing file
+    if (res?.status === 404 && !gone.has(fileKey(img))) { gone.add(fileKey(img)); if (!img.thumb) render(); }
+  };
+  return im;
 }
 
-// Saved outputs get a thumbnail as they arrive; previews (temp) only if the run saved nothing, see finish().
-async function addImages(entry, outputs) {
-  const { tree, result } = entry;
+function addImages({ tree, result }, outputs) {
   for (const out of Object.values(outputs || {})) {
     for (const img of out?.images || []) {
       if (!img.filename || result.images.length >= 32) continue;
-      if (result.images.some((i) => i.filename === img.filename && i.subfolder === (img.subfolder || "") && i.type === (img.type || "output"))) continue;
-      const entryImg = { filename: img.filename, subfolder: img.subfolder || "", type: img.type || "output" };
-      result.images.push(entryImg);
-      if (entryImg.type === "output" && isPicture(entryImg) && result.images.filter((i) => i.thumb).length < 8) await thumbnail(result, entryImg);
+      const file = { filename: img.filename, subfolder: img.subfolder || "", type: img.type || "output" };
+      if (!result.images.some((i) => fileKey(i) === fileKey(file))) result.images.push(file);
     }
-  }
-  save(tree);
-  if (tree === current) render();
-}
-
-async function finish(entry) {
-  const { tree, result } = entry;
-  if (!result.images.some((i) => i.thumb)) {
-    const last = result.images.findLast(isPicture);
-    if (last) await thumbnail(result, last);
   }
   save(tree);
   if (tree === current) render();
@@ -287,7 +283,7 @@ async function reconcile(tree) {
   const live = new Set([...(q.queue_running || []), ...(q.queue_pending || [])].map((i) => i[1]));
   for (const { v, r } of open) {
     const h = (await (await api.fetchApi(`/history/${encodeURIComponent(r.promptId)}`)).json())[r.promptId];
-    if (h) { r.status = h.status?.status_str === "error" ? "error" : "complete"; await addImages({ tree, version: v, result: r }, h.outputs); await finish({ tree, version: v, result: r }); }
+    if (h) { r.status = h.status?.status_str === "error" ? "error" : "complete"; addImages({ tree, result: r }, h.outputs); }
     else if (live.has(r.promptId)) pending.set(r.promptId, { tree, version: v, result: r });
     else r.status = "unknown";
   }
@@ -301,12 +297,11 @@ function onEvent(name, e) {
   if (!entry) return;
   const { tree, result } = entry;
   if (name === "execution_start") result.status = "running";
-  else if (name === "executed") return void addImages(entry, { o: d.output }).catch(fail);
+  else if (name === "executed") return addImages(entry, { o: d.output });
   else {
     result.status = name === "execution_error" ? "error" : name === "execution_interrupted" ? "interrupted" : "complete";
     pending.delete(d.prompt_id);
-    // "executed" thumbnails may still be in flight: give them a moment before falling back to a preview.
-    setTimeout(() => finish(entry).catch(fail), 1500);
+    save(tree);
   }
   if (tree === current) render();
 }
@@ -449,16 +444,17 @@ function rename(tree, version, nameEl) {
   input.addEventListener("blur", () => finish(true));
 }
 
+const thumbPath = (resultId, index) => `${DIR}/thumbs/${resultId}-${index}.webp`;
+
 async function exportTree(tree) {
   const thumbs = {};
-  for (const v of tree.versions) for (const r of v.results) for (const img of r.images) {
-    if (!img.thumb) continue;
-    const res = await api.getUserData(img.thumb);
-    if (!res.ok) continue;
-    const blob = await res.blob();
-    thumbs[img.thumb] = await new Promise((ok) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.readAsDataURL(blob); });
+  for (const v of tree.versions) for (const r of v.results) for (const [index, img] of r.images.entries()) {
+    if (!img.thumb && (img !== bestImage(r) || !isPicture(img))) continue;
+    const blob = img.thumb ? await api.getUserData(img.thumb).then((res) => (res.ok ? res.blob() : null)) : await makeThumb(img).catch(() => null);
+    if (!blob) continue;
+    thumbs[img.thumb || thumbPath(r.id, index)] = await new Promise((ok) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.readAsDataURL(blob); });
   }
-  const url = URL.createObjectURL(new Blob([JSON.stringify({ ...tree, thumbs })], { type: "application/json" }));
+  const url = URL.createObjectURL(new Blob([packTree({ ...tree, thumbs })], { type: "application/json" }));
   el("a", { href: url, download: `${tree.name.replace(/[^\p{L}\p{N} _-]/gu, "_")}.nkd-branches.json` }).click();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
@@ -468,18 +464,20 @@ async function importTree(file) {
   let tree, thumbs = [];
   if (data.schema === 1) ({ tree, thumbs } = migrateV1(data));
   else {
-    const { thumbs: map = {}, ...rest } = data;
-    tree = validateTree(rest);
+    tree = readTree(data);
+    const map = tree.thumbs || {};
+    delete tree.thumbs;
     tree.id = uid(); // never overwrite a tree that already exists here
     for (const v of tree.versions) for (const r of v.results) r.images.forEach((img, index) => {
-      if (img.thumb && map[img.thumb]) thumbs.push({ resultId: r.id, index, dataURL: map[img.thumb] });
+      const dataURL = map[img.thumb || thumbPath(r.id, index)];
+      if (dataURL) thumbs.push({ resultId: r.id, index, dataURL });
       delete img.thumb;
     });
   }
   for (const t of thumbs) {
-    const path = `${DIR}/thumbs/${t.resultId}-${t.index}.webp`;
+    const path = thumbPath(t.resultId, t.index);
     if (!/^data:image\/(jpeg|png|webp);base64,/.test(t.dataURL)) continue;
-    await writeThumb(path, await (await fetch(t.dataURL)).blob());
+    await store(path, await (await fetch(t.dataURL)).blob());
     findResult(tree, t.resultId).result.images[t.index].thumb = path;
   }
   trees.set(tree.id, tree);
@@ -719,7 +717,7 @@ function splitDialog(tree) {
   const inputs = groups.map((g, i) => el("input", { class: "nkd-br-field", value: i === 0 ? tree.name : `${tree.name} ${i + 1}`, "aria-label": `Name of workflow ${i + 1}` }));
   const splits = groups.map((g, i) => el("input", { type: "checkbox", checked: true, disabled: i === 0, "aria-label": `Split workflow ${i + 1} off` }));
   const picture = (g) => {
-    for (const v of [...g.versions].reverse()) for (const r of [...v.results].reverse()) { const img = bestImage(r); if (img) return el("img", { src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "", loading: "lazy" }); }
+    for (const v of [...g.versions].reverse()) for (const r of [...v.results].reverse()) { const img = bestImage(r); if (img) return smallImage(img); }
     return el("span", { class: "none" }, "no image");
   };
   d.body.append(
@@ -733,7 +731,7 @@ function splitDialog(tree) {
       d.close();
       try {
         // A copy first: the split rewrites this tree.
-        await store(`${DIR}/backups/${tree.id}-before-split.json`, JSON.stringify(tree));
+        await store(`${DIR}/backups/${tree.id}-before-split.json`, packTree(tree));
         const { kept, created } = splitTree(tree, inputs.map((x) => x.value.trim()), new Set(splits.flatMap((c, i) => (c.checked ? [] : [i]))));
         for (const t of created) trees.set(t.id, t);
         for (const t of [kept, ...created]) save(t);
@@ -895,7 +893,7 @@ function foldRow(tree, r) {
   return el("div", { class: `nkd-br-fold${b?.state === "archived" ? " archived" : ""}` }, toggle, b ? branchActions(tree, b) : null);
 }
 
-const picture = (img) => { const im = el("img", { class: "nkd-br-pic", src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "", loading: "lazy" }); im.onerror = () => im.remove(); return im; };
+const picture = (img) => smallImage(img, { class: "nkd-br-pic" });
 
 function card(tree, v, cursorId, row = {}) {
   const r = v.results.find((x) => x.id === picked.get(v.id)) || v.results.at(-1);
@@ -926,7 +924,7 @@ function card(tree, v, cursorId, row = {}) {
       const b = el("button", { type: "button", role: "option", "aria-selected": String(x.id === r.id), class: `nkd-br-th ${x.status}${x.id === r.id ? " sel" : ""}${compareA?.result === x ? " cmp" : ""}`,
         title: `Result ${i + 1}, ${STATUS[x.status] || x.status}, ${x.seeds.map((s) => s.value).join(", ") || "no seed"}`,
         onclick: (e) => { e.stopPropagation(); picked.set(v.id, x.id); expanded.add(v.id); render(); } });
-      if (img) { const im = el("img", { src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "", loading: "lazy" }); im.onerror = () => im.replaceWith(el("span", {}, "missing")); b.append(im); }
+      if (img) b.append(smallImage(img, {}, (im) => im.replaceWith(el("span", {}, "missing"))));
       else b.append(el("span", {}, STATUS[x.status] || x.status));
       return b;
     })));
@@ -965,7 +963,7 @@ function showPop(v, anchor) {
   if (!pop) return;
   const r = v.results.find((x) => x.id === picked.get(v.id)) || v.results.at(-1), img = bestImage(r);
   pop.replaceChildren(...[
-    img ? el("img", { src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "" }) : null,
+    img ? smallImage(img, { loading: "eager" }) : null,
     el("div", { class: "t" }, pointNo(current, v, true), v.name ? ` ${v.name}` : "", el("span", { class: "m" }, ` · ${ago(v.created)}`)),
     startsBranch(v),
     v.was ? el("div", { class: "m" }, `Merged into main from ${v.was}`) : null,

@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName, absorbIntoMain, readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, historyRows, describe } from "../js/lib/core.js";
+import { packTree, readTree, configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName, absorbIntoMain, readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, historyRows, describe } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -564,4 +564,36 @@ test("anchorOf finds the closest existing node through the connections of the re
   assert.deepEqual(anchorOf("a", [link(4, "a")], find), { node: { id: 4 }, steps: 1 });
   assert.deepEqual(anchorOf("a", [link("a", "b"), link("b", 3)], find), { node: { id: 3 }, steps: -2 });   // two columns to its left
   assert.equal(anchorOf("a", [link("a", "b"), link("b", "a")], find), null);
+});
+
+test("a packed tree reads back the same, keeps repeated data once and can be saved again after a run", () => {
+  const t = newTree("p"), big = "x".repeat(5000);
+  const p = (text) => ({ 1: { class_type: "Big", inputs: { data: big, text } } });
+  const w = (text) => ({ nodes: [{ id: 1, type: "Big", widgets_values: [big, text, null, undefined], widgets_values_named: { data: big, text } }], links: [] });
+  let from = null;
+  for (const x of ["a", "b", "c"]) from = placeRun(t, { from, mode: "automatic", prompt: p(x), workflow: w(x), promptId: x }).result.id;
+  const same = () => assert.deepEqual(readTree(JSON.parse(packTree(t))), JSON.parse(JSON.stringify(t)));
+  same();
+  assert.equal(packTree(t).split(big).length - 1, 1);
+  placeRun(t, { from, mode: "automatic", prompt: p("d"), workflow: w("d"), promptId: "d" });
+  same();
+  const back = readTree(JSON.parse(packTree(t)));
+  back.versions[0].workflow.nodes[0].widgets_values[1] = "edited";             // no object is shared between points
+  assert.equal(back.versions[1].workflow.nodes[0].widgets_values[1], "b");
+  assert.equal(placeRun(back, { from: back.versions.at(-1).results[0].id, mode: "automatic", prompt: p("d"), workflow: w("d"), promptId: "e" }).version.id, t.versions.at(-1).id);
+});
+
+test("data that looks like a reference is saved unpacked", () => {
+  const t = newTree("r");
+  placeRun(t, { from: null, mode: "automatic", prompt: { 1: { class_type: "A", inputs: { v: { $nkd: 0 } } } }, workflow: { nodes: [{ id: 1, type: "A" }], links: [] }, promptId: "1" });
+  assert.deepEqual(readTree(JSON.parse(packTree(t))), JSON.parse(JSON.stringify(t)));
+});
+
+test("a tree with the old long keys still matches the same configuration", () => {
+  const t = newTree("old"), w = { nodes: [{ id: 1, type: "A" }], links: [] }, p = { 1: { class_type: "A", inputs: { v: 1 } } };
+  const { version, result } = placeRun(t, { from: null, mode: "automatic", prompt: p, workflow: w, promptId: "1" });
+  delete t.keys; version.key = '{"1":{"class_type":"A","inputs":{"v":1}}}';     // as 0.17 wrote it
+  validateTree(t);
+  assert.equal(version.key, configKey(p));
+  assert.equal(placeRun(t, { from: result.id, mode: "automatic", prompt: p, workflow: w, promptId: "2" }).version, version);
 });

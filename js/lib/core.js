@@ -5,6 +5,16 @@ const SEED_KEYS = /^(seed|noise_seed)$/;
 
 export const uid = () => crypto.randomUUID();
 
+function cyrb53(text, seed = 0) {
+  let a = 0xdeadbeef ^ seed, b = 0x41c6ce57 ^ seed;
+  for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+// Trees keep this instead of the text it stands for, which can be as long as the workflow itself.
+const fingerprint = (text = "") => `${cyrb53(text)}.${cyrb53(text, 1)}.${text.length.toString(36)}`;
+
 // Same configuration = same submitted prompt once numeric seeds are blanked out.
 export function configKey(prompt) {
   const norm = (v) => {
@@ -17,7 +27,7 @@ export function configKey(prompt) {
     }
     return out;
   };
-  return JSON.stringify(norm(prompt));
+  return fingerprint(JSON.stringify(norm(prompt)));
 }
 
 export function seeds(prompt) {
@@ -85,7 +95,7 @@ export function differences(before = {}, after = {}) {
 
 // `model` 2: branches have names and `main` points at the version the workflow is currently "really" at.
 export function newTree(name = "Untitled tree") {
-  return { schema: SCHEMA, model: 2, namesV: 2, absorbV: 1, versioned: 1, major: 1, id: uid(), name, created: Date.now(), open: null, versions: [], branches: { 1: { id: 1, name: "main", state: "open" } }, mainBranch: 1, main: null, nextBranch: null };
+  return { schema: SCHEMA, keys: 2, model: 2, namesV: 2, absorbV: 1, versioned: 1, major: 1, id: uid(), name, created: Date.now(), open: null, versions: [], branches: { 1: { id: 1, name: "main", state: "open" } }, mainBranch: 1, main: null, nextBranch: null };
 }
 
 export const findVersion = (tree, id) => tree.versions.find((v) => v.id === id);
@@ -130,8 +140,8 @@ export function workflowKey(workflow, loose = false) {
   const node = (n) => [n.id, n.type, n.mode ?? 0, values(n), named(n), (n.inputs || []).map((i) => i.link ?? null)];
   // The frontend can write the same links in another order. The strict key keeps it: trees store that key per file.
   const links = (l) => (loose && Array.isArray(l) ? l.map((x) => JSON.stringify(x)).sort() : l ?? null);
-  return JSON.stringify([(workflow?.nodes || []).map(node), links(workflow?.links),
-    (workflow?.definitions?.subgraphs || []).map((g) => [g.id, (g.nodes || []).map(node), links(g.links)])]);
+  return fingerprint(JSON.stringify([(workflow?.nodes || []).map(node), links(workflow?.links),
+    (workflow?.definitions?.subgraphs || []).map((g) => [g.id, (g.nodes || []).map(node), links(g.links)])]));
 }
 
 function nodeChanges(before, after) {
@@ -582,6 +592,56 @@ function tidyNames(tree) {
   tree.namesV = 2;
 }
 
+// How a tree is written to disk. Its points repeat almost everything (each one keeps the whole workflow), so every
+// piece is written once, in `pool`, and the rest of the file refers to it by number: {"$nkd": 12}.
+const PACKED = 3, REF = "$nkd", WORTH = 40;
+const packs = new WeakMap();           // tree → what its last save wrote, so the next one only goes through what is new
+export function packTree(tree) {
+  if (!packs.has(tree)) packs.set(tree, { pool: [], at: new Map(), texts: new Map(), done: new WeakMap() });
+  const { pool, at, texts, done } = packs.get(tree);
+  const put = (json) => {
+    if (json.length < WORTH) return json;
+    let n = at.get(json);
+    if (n === undefined) { n = pool.push(json) - 1; at.set(json, n); }
+    return `{"${REF}":${n}}`;
+  };
+  const walk = (v) => {
+    if (typeof v === "string") {
+      let out = texts.get(v);
+      if (out === undefined) texts.set(v, out = put(JSON.stringify(v)));
+      return out;
+    }
+    if (!v || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) return put(`[${v.map((x) => walk(x) ?? "null").join(",")}]`);
+    if (REF in v) throw Error("in use");
+    const out = [];
+    for (const k of Object.keys(v)) {
+      const fixed = (k === "workflow" || k === "prompt") && v[k] && typeof v[k] === "object";   // never edited once saved, only replaced
+      const x = (fixed ? done.get(v[k]) : undefined) ?? walk(v[k]);
+      if (fixed) done.set(v[k], x);
+      if (x !== undefined) out.push(`${JSON.stringify(k)}:${x}`);
+    }
+    return put(`{${out.join(",")}}`);
+  };
+  let body;
+  try { body = walk(tree); } catch (e) { if (e.message !== "in use") throw e; return JSON.stringify(tree); }
+  return `{"schema":${PACKED},"tree":${body},"pool":[${pool.join(",\n")}]}`;
+}
+
+// A tree as it was saved, packed or not, ready to use. Every object is a copy of its own; only the texts are shared.
+export function readTree(data) {
+  if (data?.schema !== PACKED) return validateTree(data);
+  const open = (v) => {
+    if (!v || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map(open);
+    if (REF in v) return open(data.pool[v[REF]]);
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = open(v[k]);
+    return out;
+  };
+  return validateTree(open(data.tree));
+}
+
 export function validateTree(t) {
   if (t?.schema !== SCHEMA || typeof t.id !== "string" || typeof t.name !== "string" || !Array.isArray(t.versions)) throw Error("Not an NKD Branches tree.");
   const seen = new Set();
@@ -589,6 +649,11 @@ export function validateTree(t) {
     if (typeof v.id !== "string" || seen.has(v.id) || (v.parent && !t.versions.some((x) => x.id === v.parent)) || (!v.prompt && !v.external) || !Array.isArray(v.workflow?.nodes) || !Array.isArray(v.results))
       throw Error("The tree contains an invalid version.");
     seen.add(v.id);
+  }
+  if (t.keys !== 2) {                  // keys used to be the whole text
+    for (const v of t.versions) if (typeof v.key === "string") v.key = fingerprint(v.key);
+    for (const path in t.ext || {}) t.ext[path] = fingerprint(t.ext[path]);
+    t.keys = 2;
   }
   if (t.open && !seen.has(t.open)) t.open = null;
   if (t.pending && !seen.has(t.pending)) t.pending = null;
@@ -662,11 +727,7 @@ export function readGraph(graph, prefix = "") {
 export function canvasMark(nodes) {
   const text = JSON.stringify([...nodes].sort((a, b) => (a.id < b.id ? -1 : 1)).map((n) => [n.id, n.type, n.title, n.mode, n.pos,
     Object.entries(n.widgets).filter(([k]) => !SEED_KEYS.test(k)), n.inputs.filter((i) => i.from).map((i) => [i.name, i.from.node, i.from.output])]));
-  let a = 0xdeadbeef, b = 0x41c6ce57;    // cyrb53
-  for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
-  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
-  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
-  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+  return cyrb53(text);
 }
 
 // What changed between two readings, one entry per node, in words a person can follow.
