@@ -4,7 +4,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, historyRows, describe, isLink, startBranch, renameBranch, promote, forkTree, lineage, ancestors, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.16.0";
+const REV = "0.17.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -867,7 +867,7 @@ function branchActions(tree, b) {
   if (b.id === tree.mainBranch) return null;
   const set = (state) => () => { b.state = state; save(tree); render(); };
   return el("span", { class: "acts" }, iconBtn("git-merge", "Merge into main", () => mergeDialog(tree, b.id).catch(fail)),
-    b.state === "archived" ? iconBtn("git-branch", "Reopen this branch", set("open")) : iconBtn("archive", "Archive this branch", set("archived")));
+    b.state === "archived" ? iconBtn("undo-2", "Reopen this branch", set("open")) : iconBtn("archive", "Archive this branch", set("archived")));
 }
 
 // One row for a branch above the point it left from, for the points a merge brought in, or for main's older ones.
@@ -895,6 +895,8 @@ function card(tree, v, cursorId, row = {}) {
     v.agent ? mark("bot", `Changed by an agent: ${v.reason || "no reason given"}`) : null,
     v.external ? mark(v.proposal ? "copy" : "pencil", v.proposal ? `Proposal: ${v.file}` : `Changed outside the canvas: ${v.file}`) : null,
     isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : null,
+    el("button", { type: "button", class: "nkd-br-icon star start", "aria-label": `Start a branch from ${label(v)}`, title: "Start a branch from this point",
+      onclick: (e) => { e.stopPropagation(); hidePop(); startBranchHere(tree, v, r).catch(fail); } }, pi("git-branch"), el("span", {}, "Branch")),
     el("button", { type: "button", class: "nkd-br-icon star", "aria-label": `Restore ${label(v)} on this canvas`, title: "Replace this canvas with this version",
       onclick: (e) => { e.stopPropagation(); restoreHere(tree, v, r).catch(fail); } }, pi("history")),
     el("button", { type: "button", class: `nkd-br-icon star${v.favorite ? " on" : ""}`, "aria-pressed": String(v.favorite), "aria-label": v.favorite ? "Remove from favorites" : "Add to favorites",
@@ -1254,6 +1256,9 @@ const CSS = `
 .nkd-br-head .nkd-br-icon{width:24px;height:24px}
 /* The row's buttons take no room until they show, so the name and the chips have it. */
 .nkd-br-card:not(:hover,:focus-within) .nkd-br-head .nkd-br-icon.star:not(.on){width:0;margin-left:-6px;overflow:hidden}
+.nkd-br-card:is(:hover,:focus-within) .nkd-br-head .nkd-br-icon.start{display:flex;flex:none;align-items:center;gap:4px;width:auto;padding:0 8px;background:color-mix(in oklab,var(--primary) 25%,transparent);color:var(--foreground);font-size:var(--text-xs)}
+.nkd-br-card .nkd-br-head .nkd-br-icon.start:hover{background:color-mix(in oklab,var(--primary) 50%,transparent)}
+@container (max-width:430px){.nkd-br-card:is(:hover,:focus-within) .nkd-br-head .nkd-br-icon.start{padding:0 6px}.nkd-br-icon.start span{display:none}.nkd-br-card:hover .nkd-br-head{gap:4px}.nkd-br-card:hover .nkd-br-head .nkd-br-deltas{display:none}}
 .nkd-br-pop{position:fixed;z-index:1100;width:260px;padding:12px;border-radius:var(--radius-lg);background:var(--popover);color:var(--foreground);box-shadow:var(--shadow-lg);pointer-events:none;font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
 .nkd-br-pop[hidden]{display:none}
 .nkd-br-pop img{display:block;width:100%;max-height:260px;object-fit:contain;margin-bottom:8px;border-radius:var(--radius-md);outline:1px solid var(--border);outline-offset:-1px}

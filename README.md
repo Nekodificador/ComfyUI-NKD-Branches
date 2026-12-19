@@ -2,7 +2,21 @@
 
 Branchable generation history for ComfyUI, one tree per workflow.
 
+![A history read from the bottom up. Main is the version you keep. An abandoned branch left main and is kept just in case. A merged branch worked and is now part of main. The open branch is where you are testing, and main stays safe.](assets/history.gif)
+
+*Read it from the bottom up: main is the big pot, and every branch is a small pot on the side.*
+
 Every run is recorded with its settings, seed, status and a small preview. Change something and run again, and the new result appears as a child version. Go back to any result, press **Open in new tab**, and it opens in a new tab ready to branch off, without touching your current canvas.
+
+## How it works
+
+Each point tells you what changed, who changed it and what came out.
+
+![The parts of a point: the ring that marks where you are, its number, its name, the nodes added and removed, the values changed, the cables rewired, a robot if an agent did it, and the result. Below, how to read the line: out and back in is merged, only out is abandoned, out with a ring is where you are.](assets/point.svg)
+
+Hover a point to see its image, its seed and every value before and after.
+
+![The panel with five versions of a sunset, and the card of the hovered one with its image, seed and changes.](assets/preview.svg)
 
 ## Use
 
@@ -17,7 +31,7 @@ Open the **Branches** tab in the sidebar (tree icon) and run your workflow.
 - **Merge…** (on any version) folds a run of versions on one line into a single checkpoint, handy after a phase of adding nodes and testing. Pick the first version, press Merge…, then press Merge up to here on the last one. Every result is kept.
 - **Each point shows what kind of change it was**: a chip with the nodes added and removed, one with the number of values changed, and one with the inputs connected or disconnected. Hover it to read it in words.
 - **Changes outside the canvas**: if a saved workflow linked to a tree is edited on disk (by an agent or another editor), it appears as an **external** version within a few seconds. A copy named `Name (propuesta).json` (or `(proposal)`) next to the workflow appears as a **proposal**. They can be compared, searched and continued like any version. Moving nodes around does not count; your open canvas is never overwritten.
-- **Main and branches, like git.** Points are saved on their own (every run, every change of nodes, every edit made outside the canvas). The first branch is **main**, the line the workflow really followed to get where it is. Main's points are releases, named `v<major>.<minor>`: `v1.12` is the 12th point of the first release. Points of any other branch are named by the branch and their place on it (`variant 4`). Names never renumber while a point stays where it is. Work goes on on the branch you are on while you are at its latest point; going back to an older point and changing something, or pressing **Start branch** on any point, opens a branch. A branch you start shows at once, before it has any point; **Discard**, or restoring any point, drops it if you never used it. A branch that opens on its own is named after what started it: `from-main-12`, or the reason an agent gave (`add-two-reference-images`). An agent's change follows the same rule. Branches from trees made by an earlier version are called `old-1`, `old-2`… by age and start archived. Double-click a branch name to rename it, and a version name (or **Name**) to label a single point.
+- **Main and branches, like git.** Points are saved on their own (every run, every change of nodes, every edit made outside the canvas). The first branch is **main**, the line the workflow really followed to get where it is. Main's points are releases, named `v<major>.<minor>`: `v1.12` is the 12th point of the first release. Points of any other branch are named by the branch and their place on it (`variant 4`). Names never renumber while a point stays where it is. Work goes on on the branch you are on while you are at its latest point; going back to an older point and changing something, or hovering any point and pressing **Branch**, opens a branch. A branch you start shows at once, before it has any point; **Discard**, or restoring any point, drops it if you never used it. A branch that opens on its own is named after what started it: `from-main-12`, or the reason an agent gave (`add-two-reference-images`). An agent's change follows the same rule. Branches from trees made by an earlier version are called `old-1`, `old-2`… by age and start archived. Double-click a branch name to rename it, and a version name (or **Name**) to label a single point.
 - **The panel** starts with the branch your canvas is on and continues with the ones it came from, down to main. Time goes up, so any other branch is one row above the point it left from, drawn as an exit from the line. With one point, that row is the point; with more, it opens in place. There are two lanes, and the line tells what happened: out and back in is a merge, only out is a branch you left. Main and what you merged are blue, the branch you are experimenting on is orange, and the ones you left are a grey dotted line. A branch that left another branch goes above it and says where it started (`from test 2`). Each point shows its number, its name (or what it changed, such as `steps 20 → 30`), what kind of change it was and its image; hover it for the rest. The ring marks where the canvas is. A search shows matches from every branch.
 - **Merge into main** (on the heading of a branch, or on its row) first shows what would change: the images side by side, and every node and value before and after. The branch's points then become the next release (`test 1` to `test 3` become `v3.1` to `v3.3` if main was in release 2). The two workflows are not mixed: main becomes what the branch has, and what main had made since the branch started is kept as `main (replaced)`. `3 ahead, 1 behind main` on the heading tells you whether that will happen. **New workflow instead** starts a separate workflow from the branch and leaves main as it is.
 - **Split into separate workflows** (⋯ menu, shown when a tree holds several workflows, which happens when you use Save as): each workflow becomes a tree of its own, with its own history and its own main, as if it had been promoted. The oldest stays in the current tree, you name the others, and you can leave any of them where they are. A copy of the original tree is kept in `nkd-branches/backups/`. Workflow files saved earlier still open in their new tree.
@@ -31,6 +45,10 @@ Open the **Branches** tab in the sidebar (tree icon) and run your workflow.
 To keep the panel on the right, use ComfyUI's own setting: Settings → Appearance → Sidebar location.
 
 ## Changes from an agent
+
+![An agent is asked to turn a cat into a dog. It reads the canvas and sends its request, a panel lists every change with Decline, Apply in a new tab and Apply here, and the change becomes a point in the history.](assets/agent.svg)
+
+The panel asks only when the canvas has unsaved edits. Otherwise the change is applied straight away, and one Ctrl+Z undoes it.
 
 A local agent (Claude Code, a script) can change the workflow you have open without touching its file, and you see it on the canvas straight away:
 
