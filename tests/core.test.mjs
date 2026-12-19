@@ -1,7 +1,7 @@
 // node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
-import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lanes, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName, absorbIntoMain } from "../js/lib/core.js";
+import { configKey, seeds, phraseDiff, wordDiff, differences, newTree, placeRun, validateTree, migrateV1, findResult, summarizeChanges, label, noteStructure, addExternal, workflowKey, mergeVersions, chainBetween, lineage, branchList, startBranch, renameBranch, promote, forkTree, addSnapshot, isRecorded, workflowGroups, splitTree, addAgent, suggestBranchName, absorbIntoMain, readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, historyRows, describe } from "../js/lib/core.js";
 
 const prompt = (text, seed, cfg = 3.5) => ({
   3: { class_type: "KSampler", inputs: { seed, cfg, model: ["1", 0] }, _meta: { title: "KSampler" } },
@@ -194,9 +194,89 @@ test("workflowKey treats empty widget values as missing and sees named values", 
   assert.notEqual(workflowKey(bare), workflowKey(named));
 });
 
-test("summarizeChanges counts added, removed and changed", () => {
-  const ch = [{ what: "added" }, { what: "removed" }, { what: "replaced" }, { key: "cfg", from: "1", to: "2" }, { key: "text", del: [], ins: ["x"] }];
-  assert.deepEqual(summarizeChanges(ch), { add: 1, del: 1, chg: 3 });
+test("historyRows: a test you leave is an exit above its point, and one you merge is a detour of main", () => {
+  const t = newTree(), a = mk(t, null, "a"), b = mk(t, a.result.id, "b");
+  const say = (here, ...open) => historyRows(t, here?.version.id, new Set(open)).rows.filter((r) => r.t !== "day").map((r) => r.t === "head" ? `[${r.name}${r.here ? "*" : ""}]` : r.t === "point" ? `${r.lane}:${r.v.no}` : r.t === "fold" ? `${r.lane}(${r.name} ${r.count})` : r.t === "from" ? `from ${r.v.no}` : r.t);
+  startBranch(t, b.version, "test");
+  assert.deepEqual(say(b), ["[test*]", "empty", "from v1.2", "[main]", "0:v1.2", "0:v1.1"]);                // seen as soon as it is started
+  const x = mk(t, b.result.id, "x"), y = mk(t, x.result.id, "y"), z = mk(t, y.result.id, "z");
+  assert.deepEqual(say(z), ["[test*]", "0:test 3", "0:test 2", "0:test 1", "from v1.2", "[main]", "0:v1.2", "0:v1.1"]);
+  assert.deepEqual(say(b), ["[main*]", "1(test 3)", "0:v1.2", "0:v1.1"]);                                  // back on main
+  assert.deepEqual(say(b, `b:${x.version.branch}`), ["[main*]", "1(test 3)", "1:test 3", "1:test 2", "1:test 1", "0:v1.2", "0:v1.1"]);
+  const c = mk(t, b.result.id, "c"), head = historyRows(t, z.version.id).rows[0];
+  assert.deepEqual([c.version.no, head.ahead, head.behind], ["v1.3", 3, 1]);
+  promote(t, x.version.branch);
+  assert.deepEqual(say(z), ["[main*]", "0:v2.3", "1(test 2)", "1:main (replaced) 1", "0:v1.2", "0:v1.1"]);
+  const h = historyRows(t, z.version.id);
+  assert.deepEqual(h.groups.map((g) => g.kind), ["merged", "branch"]);
+  assert.deepEqual(h.where.get(x.version.id), [`m:${x.version.id}`]);                                        // what to open to see it
+  const r = historyRows(t, z.version.id, new Set([`m:${x.version.id}`]));
+  assert.deepEqual(r.groups[0].to - r.groups[0].from, 2);
+  assert.deepEqual([r.rows[r.lines[0].from].v.no, r.rows[r.lines[0].to].v.no], ["v2.3", "v1.1"]);             // main never breaks
+});
+
+test("historyRows folds old points of main and shows every version exactly once when all is open", () => {
+  const t = newTree(); let last = null; const all = [];
+  for (let i = 0; i < 30; i++) all.push(last = mk(t, last?.result.id ?? null, `p${i}`));
+  startBranch(t, all[2].version, "side"); const s1 = mk(t, all[2].result.id, "s1"); startBranch(t, s1.version, "deep"); mk(t, s1.result.id, "d1");
+  const closed = historyRows(t, last.version.id);
+  assert.equal(closed.rows.filter((r) => r.t === "point").length, 20);
+  const open = new Set([...closed.where.values()].flat()), full = historyRows(t, last.version.id, open).rows.filter((r) => r.t === "point").map((r) => r.v.id);
+  assert.equal(full.length, t.versions.length);
+  assert.equal(new Set(full).size, t.versions.length);
+  assert.equal(historyRows(newTree(), null).rows.length, 0);
+});
+
+test("historyRows shows a merged point that is alone, and ties each branch to its own point", () => {
+  const t = newTree(), a = mk(t, null, "a"), side = (n) => { startBranch(t, a.version, n); return mk(t, a.result.id, n); };
+  mk(t, a.result.id, "b"); side("one"); side("two");
+  const s = side("test"), s2 = mk(t, s.result.id, "s2");
+  promote(t, s.version.branch);
+  const h = historyRows(t, s2.version.id), kinds = h.rows.filter((r) => r.t !== "day");
+  assert.deepEqual(kinds.slice(1, 3).map((r) => [r.t, r.lane]), [["point", 0], ["point", 1]]);
+  assert.equal(kinds.at(-1).v.id, a.version.id);                                                             // every exit is above the point it leaves
+  for (const g of h.groups.filter((x) => x.kind === "branch")) assert.equal(h.rows[g.parent].v.id, a.version.id);
+});
+
+test("historyRows keeps to two lanes: a branch of a branch goes above it and says where it left", () => {
+  const t = newTree(), a = mk(t, null, "a"), go = (from, n) => { startBranch(t, from.version, n); return mk(t, from.result.id, n); };
+  const one = go(a, "one"), one2 = mk(t, one.result.id, "one2"), two = go(one, "two"); go(two, "three"); mk(t, a.result.id, "b");
+  const show = (...open) => historyRows(t, a.version.id, new Set(open)).rows.filter((r) => r.lane === 1).map((r) => r.only?.from ? `${r.only.name} from ${r.only.from.no}` : r.t === "fold" ? `(${r.name} ${r.count}, ${r.inside} inside)` : r.v.no);
+  assert.deepEqual(show(), ["(one 2, 2 inside)"]);
+  assert.deepEqual(show(`b:${one.version.branch}`), ["three from two 1", "two from one 1", "(one 2, 2 inside)", "one 2", "one 1"]);
+  assert.equal(Math.max(...historyRows(t, one2.version.id, new Set([...historyRows(t, a.version.id).where.values()].flat())).rows.map((r) => r.lane || 0)), 1);
+});
+
+test("starting a branch again takes the name back when the first one was never used", () => {
+  const t = newTree(), a = mk(t, null, "a");
+  startBranch(t, a.version, "test");
+  assert.equal(startBranch(t, a.version, "test").name, "test");
+});
+
+test("describe says what an unnamed point did", () => {
+  const p = (changes, more) => describe({ name: "", parent: "x", changes, ...more });
+  assert.equal(p([{ key: "steps", from: "20", to: "30" }]), "steps 20 → 30");
+  assert.equal(p([{ key: "cfg", from: "1", to: "2" }, { what: "added", title: "Upscale" }]), "Added Upscale, +1 more");
+  assert.equal(p([{ key: "text", del: ["a cat"], ins: ["a dog"] }]), "text: + a dog");
+  assert.equal(p([{ key: "image", from: "—", to: '["12",0]' }]), "image connected");
+  assert.equal(p([], { parent: null }), "First version");
+  assert.equal(p([], { name: "Hero" }), "Hero");
+});
+
+test("the same links in another order are the same canvas", () => {
+  const w = (...links) => ({ nodes: [{ id: 1, type: "A" }], links }), x = [1, 1, 0, 2, 0, "X"], y = [2, 1, 0, 3, 0, "X"];
+  assert.equal(workflowKey(w(x, y), true), workflowKey(w(y, x), true));
+  assert.notEqual(workflowKey(w(x, y), true), workflowKey(w(x), true));
+});
+
+test("branch names keep the letters of accented words", () => {
+  assert.equal(suggestBranchName(newTree(), null, "Vídeo extendido, año y acción"), "video-extendido-ano-y-accion");
+});
+
+test("summarizeChanges tells nodes, values and connections apart", () => {
+  const ch = [{ what: "added" }, { what: "removed" }, { what: "replaced" }, { key: "cfg", from: "1", to: "2" }, { key: "text", del: [], ins: ["x"] },
+    { key: "mask", what: "edited" }, { key: "image", from: "—", to: '["12",0]' }, { key: "clip", from: '["5:3",1]', to: "—" }, { key: "size", from: "[1,2]", to: "[3,4]" }];
+  assert.deepEqual(summarizeChanges(ch), { add: 2, del: 2, values: 4, links: 2 });
 });
 
 test("workflowKey loose ignores seeds; isRecorded and addSnapshot keep unrun edits", () => {
@@ -290,20 +370,6 @@ test("trees from before named branches: main is the line to where the canvas is"
   assert.equal(validateTree(t), t);                                          // idempotent
 });
 
-test("lanes: main's line is the first column, open branches get their own", () => {
-  const t = newTree();
-  const a = mk(t, null, "a"), b = mk(t, a.result.id, "b");
-  startBranch(t, a.version, "hero");
-  const h1 = mk(t, a.result.id, "h1");
-  const { lane, count } = lanes(t);
-  assert.equal(lane.get(a.version.id), 0);
-  assert.equal(lane.get(b.version.id), 0);
-  assert.equal(lane.get(h1.version.id), 1);
-  assert.equal(count, 2);
-  promote(t, h1.version.branch);
-  assert.equal(lanes(t).count, 1);                                           // nothing left to branch from
-});
-
 test("forkTree starts an independent workflow from a version and remembers where it came from", () => {
   const t = newTree("Base Workflow");
   const a = mk(t, null, "a"), b = mk(t, a.result.id, "b");
@@ -376,8 +442,9 @@ test("branches are named after what started them", () => {
   const f1 = mk(t, a.result.id, "fork one"), f2 = mk(t, a.result.id, "fork two");        // two forks from the same point
   assert.deepEqual([f1, f2].map((x) => x.version.no), ["from-v1.1 1", "from-v1.1-2 1"]);
   assert.equal(suggestBranchName(t, b.version), "from-v1.2");
-  const ag = addAgent(t, { from: f1.result.id, prompt: prompt("agent", 1), workflow: wf, reason: "Add two reference images!" });
-  assert.equal(ag.no, "add-two-reference-images 1");                                 // an agent away from main's head: its own line
+  assert.equal(addAgent(t, { from: f1.result.id, prompt: prompt("agent 1", 1), workflow: wf, reason: "Stay" }).no, "from-v1.1 2");  // at the end of a branch: it goes on there
+  const ag = addAgent(t, { from: a.result.id, prompt: prompt("agent", 1), workflow: wf, reason: "Add two reference images!" });
+  assert.equal(ag.no, "add-two-reference-images 1");                                 // from an older point: its own line, named after the reason
   assert.equal(addAgent(t, { from: b.result.id, prompt: prompt("agent 2", 1), workflow: wf, reason: "Tidy" }).no, "v1.3");  // at main's head: main
 });
 
@@ -439,3 +506,62 @@ test("trees numbered main N get releases: v1.n, and a new major for each run of 
   assert.equal(mk(t, d.result.id, "e").version.no, "v2.3");
 });
 
+// A live graph as the frontend has it, reduced to what readGraph looks at.
+const liveNode = (id, type, title, pos, widgets = {}, inputs = []) => ({ id, type, title, pos, size: [200, 100], mode: 0,
+  widgets: Object.entries(widgets).map(([name, value]) => ({ name, value })), inputs: inputs.map(([name, link]) => ({ name, type: "X", link })), outputs: [{ name: "OUT", type: "X" }, { name: "MASK", type: "X" }] });
+const liveGraph = (nodes, links = {}) => ({ _nodes: nodes, links, getNodeById(id) { return this._nodes.find((n) => n.id === id); } });
+const sample = () => liveGraph([
+  liveNode(1, "Loader", "Loader", [0, 0]),
+  liveNode(2, "Text", "Prompt", [300, 0], { text: "a cat", seed: 1 }, [["clip", 7]]),
+], { 7: { origin_id: 1, origin_slot: 0 } });
+
+test("readGraph gives ids, values and links, and follows subgraphs", () => {
+  const g = sample();
+  g._nodes[0].subgraph = { ...liveGraph([liveNode(5, "Inner", "", [0, 0], {}, [["x", 1]])], { 1: { origin_id: -10, origin_slot: 0 } }), inputs: [{ name: "model" }] };
+  const nodes = readGraph(g);
+  assert.deepEqual(nodes.map((n) => n.id), ["1", "1:5", "2"]);
+  assert.equal(nodes[1].title, "Inner");
+  assert.deepEqual(nodes[1].inputs[0].from, { node: "input", output: "model" });
+  assert.deepEqual(nodes[2].widgets, { text: "a cat", seed: 1 });
+  assert.deepEqual(nodes[2].inputs[0].from, { node: "1", output: "OUT" });
+});
+
+test("canvasMark changes with what a person does to the canvas, and only then", () => {
+  const mark = (edit) => { const g = sample(); edit?.(g); return canvasMark(readGraph(g)); }, base = mark();
+  assert.equal(mark((g) => g._nodes.reverse()), base);                              // brought to the front
+  assert.equal(mark((g) => { g._nodes[0].size = [400, 400]; }), base);
+  assert.equal(mark((g) => { g._nodes[1].widgets[1].value = 99; }), base);         // the seed moved on
+  for (const edit of [(g) => { g._nodes[0].pos = [5, 0]; }, (g) => { g._nodes[0].title = "x"; }, (g) => { g._nodes[0].mode = 4; }, (g) => { g._nodes[1].widgets[0].value = "a dog"; },
+    (g) => { g._nodes[1].inputs[0].link = null; }, (g) => { g.links[7].origin_slot = 1; }, (g) => g._nodes.pop()]) assert.notEqual(mark(edit), base);
+});
+
+test("canvasDiff says what changed by node, with the values and names before and after", () => {
+  const before = readGraph(sample()), g = sample();
+  g._nodes[1].title = "Positive"; g._nodes[1].widgets[0].value = "a dog"; g._nodes[1].mode = 4; g.links[7] = { origin_id: 3, origin_slot: 0 };
+  g._nodes.push(liveNode(3, "Loader", "New loader", [0, 0], { name: "b" })); g._nodes.shift();
+  const d = canvasDiff(before, readGraph(g));
+  assert.deepEqual(d.map((n) => [n.what, n.title, n.was]), [["changed", "Positive", "Prompt"], ["added", "New loader", undefined], ["removed", "Loader", undefined]]);
+  assert.deepEqual(d[0].rows.map((r) => [r.key, r.from, r.to]), [["Title", "Prompt", "Positive"], ["Mode", "active", "bypass"], ["text", "a cat", "a dog"], ["clip", "Loader", "New loader"]]);
+  assert.deepEqual(d[1].rows.map((r) => [r.key, r.from, r.to]), [["name", null, "b"]]);
+  assert.deepEqual(canvasDiff(before, before), []);
+  g._nodes = sample()._nodes; g.links[7] = { origin_id: 1, origin_slot: 1 };         // another output of the same node
+  assert.deepEqual(canvasDiff(before, readGraph(g))[0].rows.map((r) => [r.from, r.to]), [["Loader (OUT)", "Loader (MASK)"]]);
+});
+
+test("freeSpot keeps a free position and moves a covered one to the nearest gap", () => {
+  const boxes = [[0, 0, 200, 100], [0, 130, 200, 100], [230, 0, 200, 100]];
+  const hits = (p, [w, h]) => boxes.some((r) => p[0] < r[0] + r[2] && r[0] < p[0] + w && p[1] < r[1] + r[3] && r[1] < p[1] + h);
+  assert.deepEqual(freeSpot([1000, 1000], [50, 50], boxes), [1000, 1000]);
+  assert.deepEqual(freeSpot([200, 100], [50, 25], boxes), [200, 100]);              // touching is not covering
+  assert.deepEqual(freeSpot([0, 0], [200, 100], []), [0, 0]);
+  for (const want of [[0, 0], [10, 140], [100, 50], [240, 10]]) assert.equal(hits(freeSpot(want, [200, 100], boxes), [200, 100]), false);
+  assert.deepEqual(freeSpot([0, 135], [200, 100], boxes), [0, 260]);
+});
+
+test("anchorOf finds the closest existing node through the connections of the request", () => {
+  const link = (from, to) => ({ connect: { from, output: "o", to, input: "i" } });
+  const find = (x) => (typeof x === "number" ? { id: x } : null);
+  assert.deepEqual(anchorOf("a", [link(4, "a")], find), { node: { id: 4 }, steps: 1 });
+  assert.deepEqual(anchorOf("a", [link("a", "b"), link("b", 3)], find), { node: { id: 3 }, steps: -2 });   // two columns to its left
+  assert.equal(anchorOf("a", [link("a", "b"), link("b", "a")], find), null);
+});

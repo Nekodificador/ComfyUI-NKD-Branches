@@ -2,9 +2,9 @@
 // Rewrite of Branches v0.1.1 (MIT, Branches contributors); see LICENSE-Branches-MIT.
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, lanes, branchList, startBranch, renameBranch, promote, forkTree, lineage, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
+import { readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, historyRows, describe, isLink, startBranch, renameBranch, promote, forkTree, lineage, ancestors, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.14.0";
+const REV = "0.16.0";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -25,7 +25,7 @@ let filter = "";
 let pop = null;
 let mountedAt = 0;                     // hover card shown beside the sidebar
 const expanded = new Set(), picked = new Map();
-const folds = new Map();            // tree id → { open: branches unfolded in the panel, cur: version the canvas continues from }
+const folds = new Map();            // tree id → { open: folds opened in the panel, cur: version the canvas continues from, show: one to bring into view }
 
 const setting = (id) => app.extensionManager.setting.get(id);
 const activeWorkflow = () => app.extensionManager.workflow?.activeWorkflow;
@@ -64,6 +64,9 @@ const ICONS = {
   "images": "<g><path d=\"m22 11l-1.296-1.296a2.4 2.4 0 0 0-3.408 0L11 16\"/><path d=\"M4 8a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2\"/><circle cx=\"13\" cy=\"7\" r=\"1\"/><rect width=\"14\" height=\"14\" x=\"8\" y=\"2\" rx=\"2\"/></g>",
   "pencil": "<path d=\"M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zM15 5l4 4\"/>",
   "link": "<g><path d=\"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71\"/><path d=\"M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71\"/></g>",
+  "minus": "<path d=\"M5 12h14\"/>",
+  "workflow": "<g><rect width=\"8\" height=\"8\" x=\"3\" y=\"3\" rx=\"2\"/><path d=\"M7 11v4a2 2 0 0 0 2 2h4\"/><rect width=\"8\" height=\"8\" x=\"13\" y=\"13\" rx=\"2\"/></g>",
+  "sliders-horizontal": "<path d=\"M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4\"/>",
   "plus": "<path d=\"M5 12h14m-7-7v14\"/>",
   "download": "<g><path d=\"M12 15V3m9 12v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><path d=\"m7 10l5 5l5-5\"/></g>",
   "upload": "<path d=\"M12 3v12m5-7l-5-5l-5 5m14 7v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/>",
@@ -168,14 +171,16 @@ async function findLinked(tab, graphId) {
 // Which workflow the canvas shows: the tab, the graph and the tree its marker names. When it changes (a tab
 // switch, a load), the panel follows. Loading does not tell us when the tab has settled, so we look.
 let seen = "";
-const signature = () => `${activeWorkflow()?.path ?? ""}|${app.rootGraph?.id ?? ""}|${markerOf(app.rootGraph)?.tree ?? ""}`;
+const signature = (tab = activeWorkflow(), graph = app.rootGraph) => `${tab?.path ?? ""}|${graph?.id ?? ""}|${markerOf(graph)?.tree ?? ""}`;
+let syncs = 0;                       // a tree that loads slowly must not replace the one of the tab you moved on to
 
 async function syncActive() {
-  const graph = app.rootGraph, tab = activeWorkflow(), mark = markerOf(graph);
+  const graph = app.rootGraph, tab = activeWorkflow(), mark = markerOf(graph), run = ++syncs;
   state = { loading: !!mark?.tree && !trees.has(mark.tree), error: "" };
   if (state.loading) render();
   let tree = null;
-  try { tree = mark?.tree ? await loadTree(mark.tree) : null; } catch (e) { state = { loading: false, error: e.message || String(e) }; current = null; render(); throw e; }
+  try { tree = mark?.tree ? await loadTree(mark.tree) : null; } catch (e) { if (run !== syncs) return; state = { loading: false, error: e.message || String(e) }; current = null; render(); throw e; }
+  if (run !== syncs) return;
   state.loading = false;
   // The id of the workflow file may differ from the graph's own id until the tab is settled: try both.
   const gid = [graph?.id, tab?.activeState?.id, tab?.initialState?.id].find((id) => id && tree?.moved?.[id]), moved = gid && tree.moved[gid];
@@ -188,9 +193,10 @@ async function syncActive() {
     // Marker in memory only: opening a workflow must not mark it as modified.
     if (tree && graph) (graph.extra ||= {})[MARK] = { tree: tree.id };
   }
+  if (run !== syncs) return;
   if (tree) remember(tree, tab, graph?.id);
   current = tree;
-  seen = signature();
+  seen = signature(tab, graph);
   render();
 }
 
@@ -293,8 +299,8 @@ function onEvent(name, e) {
 /* ---------------- seeds ---------------- */
 
 // Execution ids look like "12" or "5:12" (node 12 inside the subgraph of node 5).
-function nodeByExecId(execId) {
-  let graph = app.rootGraph, node = null;
+function nodeByExecId(execId, from = app.rootGraph) {
+  let graph = from, node = null;
   for (const part of String(execId).split(":")) {
     node = graph?.getNodeById(Number(part)) ?? graph?.getNodeById(part);
     graph = node?.subgraph;
@@ -400,7 +406,7 @@ async function restoreHere(tree, version, result, quiet = false) {
   await app.loadGraphData(data, true, false, tab);
   const cursor = result?.id ?? version.id;
   cursors.set(tab, cursor);
-  tree.cursor = cursor; tree.pending = null;
+  tree.cursor = cursor; tree.pending = null; tree.nextBranch = null;   // a branch just started and not used is left behind
   if (result && { "New seed": 1 }[setting(SET_SEED)]) restoreSeeds(result.seeds, false);
   track(tab);
   save(tree); render();
@@ -419,7 +425,7 @@ function rename(tree, version, nameEl) {
   nameEl.replaceChildren(input); input.focus(); input.select();
   let done = false;
   const finish = (ok) => {
-    if (done) return; done = true;
+    if (done) return; done = true; input.blur();
     if (ok) { version.name = input.value.trim(); save(tree); }
     render();
   };
@@ -559,13 +565,25 @@ const STATUS = { queued: "queued", running: "generating", complete: "done", erro
 
 const GLYPH = { add: "+", del: "\u2212", chg: "~" };
 
-// "+1 −1 ~3": how many nodes or values were added, removed and changed, readable without opening the version.
-function deltas(v, nodesOnly = false) {
+// What kind of change a version made, readable without opening it: one chip for nodes added and removed, one for
+// values changed, one for inputs connected or disconnected.
+function deltas(v, words = false) {
   if (!v.parent || !v.changes.length) return null;
-  const s = summarizeChanges(v.changes), parts = [["add", "added"], ["del", "removed"], ["chg", "changed"]].filter(([k]) => s[k] && (!nodesOnly || k !== "chg"));
-  if (!parts.length) return null;
-  const text = parts.map(([k, w]) => `${s[k]} ${w}`).join(", ");
-  return el("span", { class: "nkd-br-deltas", title: text, "aria-label": text }, parts.map(([k]) => el("span", { class: k }, `${GLYPH[k]}${s[k]}`)));
+  const s = summarizeChanges(v.changes), nodes = [s.add && `${GLYPH.add}${s.add}`, s.del && `${GLYPH.del}${s.del}`].filter(Boolean);
+  const chip = (icon, text, title) => el("span", { class: "nkd-br-chip", role: "img", title, "aria-label": title }, pi(icon), words ? title : text);
+  const chips = [
+    nodes.length ? chip("workflow", nodes.join(" "), `Nodes: ${[s.add && `${s.add} added`, s.del && `${s.del} removed`].filter(Boolean).join(", ")}`) : null,
+    s.values ? chip("sliders-horizontal", s.values, `Values: ${s.values} changed`) : null,
+    s.links ? chip("link", s.links, `Connections: ${s.links} added or removed`) : null,
+  ].filter(Boolean);
+  return chips.length ? el("span", { class: "nkd-br-deltas" }, chips) : null;
+}
+
+// A link in a list of changes, by the name of the node it comes from.
+function linkName(v, s) {
+  if (!isLink(s)) return "not connected";
+  const id = JSON.parse(s)[0], old = v.parent && findVersion(current, v.parent);
+  return v.prompt?.[id]?._meta?.title || old?.prompt?.[id]?._meta?.title || `node ${id}`;
 }
 
 function changeList(v) {
@@ -574,7 +592,7 @@ function changeList(v) {
   return el("ul", { class: "nkd-br-chg" }, v.changes.slice(0, 6).map((c) => el("li", { class: changeKind(c) },
     el("span", { class: "g", "aria-hidden": "true" }, GLYPH[changeKind(c)]),
     el("span", { class: "k" }, `${c.title}${c.key ? ": " + c.key : ""}`),
-    el("span", { class: "v" }, c.what ? c.what : c.del ? [c.del.map((x) => [el("del", {}, x), " "]), c.ins.map((x) => [el("ins", {}, "+ " + x), " "])] : `${c.from} → ${c.to}`))),
+    el("span", { class: "v" }, c.what ? c.what : c.del ? [c.del.map((x) => [el("del", {}, x), " "]), c.ins.map((x) => [el("ins", {}, "+ " + x), " "])] : isLink(c.from) || isLink(c.to) ? `${linkName(v, c.from)} → ${linkName(v, c.to)}` : [el("del", {}, c.from), " → ", el("ins", {}, c.to)]))),
     v.changes.length > 6 ? el("li", { class: "more" }, `+${v.changes.length - 6} more`) : null);
 }
 
@@ -626,23 +644,38 @@ async function startBranchHere(tree, v, r) {
   toast("success", `Branch “${b.name}” started`, `The canvas is on ${v.no}. The next point goes into the branch.`);
 }
 
-function promoteDialog(tree, b) {
-  const tip = b.points[0], d = dialog(`Promote “${b.name}”`);
-  const name = el("input", { class: "nkd-br-field", value: `${tree.name} (${b.name})`, "aria-label": "Name of the new workflow" });
-  const choice = (title, text, onclick) => el("button", { type: "button", class: "nkd-br-btn", onclick }, el("span", {}, title), el("small", {}, text));
-  d.body.append(
-    el("p", {}, `${b.off} point${b.off === 1 ? "" : "s"} on ${b.name} that main does not have. The latest is ${tip.no}.`),
-    el("div", { class: "nkd-br-pick" },
-      choice("Make it main", `Main moves to ${tip.no}, and the branch's ${b.off} point${b.off === 1 ? "" : "s"} become release v${(tree.major ?? 1) + 1}. What main made since the branch started is kept as “main (replaced)”.`, () => {
-        d.close();
-        const r = promote(tree, b.id);
-        save(tree); render();
-        const first = r.absorbed[0], last = r.absorbed.at(-1);
-        toast("success", `“${b.name}” is now main`, `${r.absorbed.length ? `Its points are now ${first.no}${last !== first ? ` to ${last.no}` : ""}. ` : ""}${r.replaced ? `${r.replaced} point${r.replaced === 1 ? "" : "s"} main had since it started are kept as “main (replaced)”.` : "Nothing was replaced."}`);
-      }),
-      choice("Create a new workflow", `A separate workflow starts from ${tip.no} and opens in a new tab. Main stays as it is.`, () => { d.close(); forkAsNewWorkflow(tree, tip, name.value.trim() || tree.name, b).catch(fail); })),
-    el("label", { class: "nkd-br-fieldrow" }, el("span", {}, "Name, if you create a new workflow"), name));
-  d.foot.append(el("button", { type: "button", class: "nkd-br-btn", onclick: () => d.close() }, "Cancel"));
+// Nodes of a saved workflow, read the way the open canvas is.
+function readSaved(workflow) {
+  const copy = new app.rootGraph.constructor();
+  try { copy.configure(structuredClone(workflow)); maskIds(copy); return readGraph(copy); } finally { release(copy); }
+}
+
+// Before a branch becomes main: the image and the settings main has now and would have, and what stays out.
+async function mergeDialog(tree, id) {
+  const pts = tree.versions.filter((v) => v.branch === id).sort((a, b) => a.created - b.created), tip = pts.at(-1), head = findVersion(tree, tree.main), name = tree.branches[id].name;
+  const keeps = ancestors(tree, tip.id), lost = tree.versions.filter((v) => v.branch === tree.mainBranch && lineage(tree).has(v.id) && !keeps.has(v.id));
+  const d = dialog(`Merge “${name}” into main`);
+  d.el.classList.add("review");
+  // A point that changed nothing shows the image of the one before it.
+  const imageOf = (v) => bestImage(v.results.findLast((r) => bestImage(r))) || (v.parent && !v.changes.length ? imageOf(findVersion(tree, v.parent)) : undefined);
+  const shot = (v, text) => { const img = imageOf(v); return el("figure", {}, img ? picture(img) : el("div", { class: "nkd-br-noimg" }, "No image"), el("figcaption", {}, text)); };
+  if (imageOf(head) || imageOf(tip)) d.body.append(el("div", { class: "nkd-br-pair" }, shot(head, `Main now: ${head.no}`), shot(tip, `After merging: ${tip.no}`)));
+  let diff = null;
+  try { diff = canvasDiff(readSaved(workflowOf(head)), readSaved(workflowOf(tip))); } catch (e) { console.warn("[NKD Branches] could not compare the two workflows", e); }
+  d.body.append(...(diff ? diffView(diff, "Both have the same nodes and values.") : [el("p", {}, "The two workflows could not be compared here.")]));
+  if (lost.length) d.body.append(el("p", { class: "nkd-br-warn" }, pi("triangle-alert"), el("span", {}, `Main has ${points(lost.length)} that “${name}” does not: ${lost.slice(0, 3).map((v) => `${v.no} ${describe(v)}`).join("; ")}${lost.length > 3 ? "…" : ""}. ${lost.length === 1 ? "It is" : "They are"} kept as “main (replaced)”, not mixed in.`)));
+  d.foot.append(el("button", { type: "button", class: "nkd-br-btn", onclick: () => d.close() }, "Cancel"),
+    el("button", { type: "button", class: "nkd-br-btn", title: "Main stays as it is", onclick: async () => {
+      d.close();
+      const title = await askName("Create a new workflow", `It starts from ${tip.no} and opens in a new tab. Main stays as it is.`, `${tree.name} (${name})`, "Create");
+      if (title) forkAsNewWorkflow(tree, tip, title, tree.branches[id]).catch(fail);
+    } }, "New workflow instead…"),
+    el("button", { type: "button", class: "nkd-br-btn primary", onclick: () => {
+      d.close();
+      const r = promote(tree, id), first = r.absorbed[0], last = r.absorbed.at(-1);
+      save(tree); render();
+      toast("success", `“${name}” is merged into main`, `${r.absorbed.length ? `Its points are now ${first.no}${last !== first ? ` to ${last.no}` : ""}. ` : ""}${r.replaced ? `${points(r.replaced)} of main ${r.replaced === 1 ? "is" : "are"} kept as “main (replaced)”.` : ""}`);
+    } }, "Merge into main"));
 }
 
 // A new workflow with its own tree, starting from a copy of a version. The old tree remembers nothing of it;
@@ -702,12 +735,14 @@ function openMap(tree) {
   d.el.classList.add("map");
   const vs = [...tree.versions].sort((a, b) => b.created - a.created);
   const line = lineage(tree), key = (v) => (line.has(v.id) ? "main" : v.branch);
+  const cursor = cursors.get(activeWorkflow()) ?? tree.cursor;
+  const here = tree.versions.find((v) => v.id === cursor || v.results.some((r) => r.id === cursor));
   const first = new Map(), count = new Map();
   for (const v of tree.versions) { first.set(key(v), Math.min(first.get(key(v)) ?? Infinity, v.created)); count.set(key(v), (count.get(key(v)) || 0) + 1); }
   const order = [...first].sort((a, b) => (a[0] === "main" ? -1 : b[0] === "main" ? 1 : a[1] - b[1])).map(([b]) => b);
   const nameOf = (k) => (k === "main" ? "main" : tree.branches[k]?.name || "");
   const CW = order.length > 8 ? 18 : 22, GW = 20 + order.length * CW, RH = 28, DH = 32, TOP = 6;
-  const col = new Map(order.map((b, i) => [b, i])), tone = (k) => `var(--nkd-br-lane-${laneVar(col.get(k))})`;
+  const col = new Map(order.map((b, i) => [b, i])), onPath = new Set([...ancestors(tree, here?.id)].map((id) => key(findVersion(tree, id)))), tone = (k) => toneVar(k === "main" ? 0 : onPath.has(k) ? 1 : 2);
   const X = (v) => 14 + col.get(key(v)) * CW + CW / 2;
 
   // Rows: a day heading whenever the day changes, then the point.
@@ -718,8 +753,7 @@ function openMap(tree) {
     if (t !== day) { day = t; items.push({ day: t, y }); y += DH; }
     ys.set(v.id, y + RH / 2); items.push({ v, y }); y += RH;
   }
-  const H = y + 10, cursor = cursors.get(activeWorkflow()) ?? tree.cursor;
-  const here = tree.versions.find((v) => v.id === cursor || v.results.some((r) => r.id === cursor));
+  const H = y + 10;
   const tips = new Map();                              // the newest point of each branch carries its name
   for (const v of vs) if (!tips.has(key(v))) tips.set(key(v), v);
 
@@ -774,7 +808,7 @@ function openMap(tree) {
 // Bring a version's card into view in the panel.
 function reveal(tree, v) {
   expanded.add(v.id);
-  foldsOf(tree).open.add(v.branch);
+  foldsOf(tree).show = v.id;
   filter = "";
   render();
   setTimeout(() => root?.querySelector(`[data-id="${v.id}"]`)?.scrollIntoView({ block: "center" }), 120);
@@ -784,71 +818,91 @@ const mark = (icon, text, tone = "") => el("span", { class: `nkd-br-mark ${tone}
 
 function foldsOf(tree, cursorId) {
   let st = folds.get(tree.id);
-  if (!st) folds.set(tree.id, st = { open: new Set(), cur: null });
+  if (!st) folds.set(tree.id, st = { open: new Set(), cur: null, show: null });
   const cur = cursorId && tree.versions.find((v) => v.id === cursorId || v.results.some((r) => r.id === cursorId));
-  if (cur && cur.id !== st.cur) { st.cur = cur.id; st.open.add(cur.branch); }
+  if (cur && cur.id !== st.cur) { st.cur = cur.id; st.show = cur.id; }
   return st;
 }
 
 const iconBtn = (icon, text, onclick) => el("button", { type: "button", class: "nkd-br-icon", "aria-label": text, title: text, onclick: (e) => { e.stopPropagation(); onclick(); } }, pi(icon));
 const points = (n) => `${n} ${n === 1 ? "point" : "points"}`;
-const laneVar = (i) => (i === 0 ? 1 : [0, 2, 3, 4][(i - 1) % 4]);   // main is the accent colour, branches take the others
-const MAIN_SHOWN = 8;                                                 // main's newest points shown; older ones fold
+const toneVar = (n) => `var(--nkd-br-tone-${n})`, LEFT = 2;          // see historyRows: main, experiment, left
+
+// A branch is its name with an icon in the colour of its line, so it never reads as one of the points under it.
+function branchTag(name, tone, nameEl = el("span", { class: "b" }, name)) {
+  return el("span", { class: "nkd-br-tag", style: `--tone:${toneVar(tone)}` }, pi("git-branch"), nameEl);
+}
+
+// Under its branch a point only needs its number; the branch name comes back in search results.
+function pointNo(tree, v, long) {
+  const name = tree.branches[v.branch]?.name, inBranch = name && v.no === `${name} ${v.no.split(" ").at(-1)}`;
+  return el("span", { class: "nkd-br-no" }, inBranch && !long ? `#${v.no.slice(name.length + 1)}` : v.no);
+}
 
 function renameBranchInline(tree, b, nameEl) {
   if (nameEl.querySelector("input")) return;
   const input = el("input", { class: "nkd-br-rename", value: b.name, "aria-label": `Name of branch ${b.name}` });
   nameEl.replaceChildren(input); input.focus(); input.select();
   let done = false;
-  const finish = (ok) => { if (done) return; done = true; if (ok) { renameBranch(tree, b.id, input.value); save(tree); } render(); };
+  const finish = (ok) => { if (done) return; done = true; input.blur(); if (ok) { renameBranch(tree, b.id, input.value); save(tree); } render(); };
   input.addEventListener("click", (e) => e.stopPropagation());
   input.addEventListener("keydown", (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); });
   input.addEventListener("blur", () => finish(true));
 }
 
-// Heading of a branch that is shown in full: the open ones, and main.
-function branchHead(tree, b) {
-  const name = el("span", { class: "b", title: b.isMain ? "main" : "Double-click to rename" }, b.name);
-  if (!b.isMain) name.addEventListener("dblclick", () => renameBranchInline(tree, b, name));
-  const from = !b.isMain && findVersion(tree, b.first.parent);
-  return el("div", { class: `nkd-br-bhead${b.isMain ? " main" : ""}` }, name,
-    el("span", { class: "m" }, `${points(b.isMain ? b.points.length : b.off)}${from ? `, from ${from.no}` : ""}`),
-    b.isMain ? null : el("span", { class: "acts" },
-      iconBtn("git-merge", "Promote this branch", () => promoteDialog(tree, b)),
-      iconBtn("archive", "Archive this branch", () => { tree.branches[b.id].state = "archived"; save(tree); render(); })));
+const behindText = (r) => `main has ${points(r.behind)} made after this branch started`;
+
+// Heading of the branch the canvas is on, and of the ones it came from.
+function branchHead(tree, r) {
+  const b = tree.branches[r.key], own = b && !r.isMain;
+  const name = el("span", { class: "b", title: own ? "Double-click to rename" : null }, r.name);
+  if (own) name.addEventListener("dblclick", () => renameBranchInline(tree, b, name));
+  const info = r.empty ? "just started" : r.isMain || !own ? points(r.count) : [el("span", { class: "ahead", title: `${points(r.ahead)} main does not have` }, `${r.ahead} ahead`), r.behind ? el("span", { title: behindText(r) }, `${r.behind} behind main`) : null];
+  return el("div", { class: "nkd-br-bhead" }, branchTag(r.name, r.tone, name), el("span", { class: "m" }, info),
+    r.empty ? el("span", { class: "acts" }, el("button", { type: "button", class: "nkd-br-btn", title: "Drop this branch. Nothing is lost: it has no points.", onclick: () => { tree.nextBranch = null; save(tree); render(); } }, "Discard"))
+      : own && r.here ? el("span", { class: "acts" }, el("button", { type: "button", class: "nkd-br-btn", onclick: () => mergeDialog(tree, b.id).catch(fail) }, pi("git-merge"), el("span", {}, "Merge", el("span", { class: "wide" }, " into main")))) : null);
 }
 
-// One folded row for a branch (or for main's older points). The chips are what started the branch.
-function branchRow(tree, b, run, isOpen) {
-  const from = findVersion(tree, b.first.parent), merged = !b.isMain && b.off === 0;
-  const toggle = el("button", { type: "button", class: "tog", "aria-expanded": String(isOpen), title: `${b.name}${from ? `, started from ${from.no}` : ""}`,
-    onclick: () => { isOpen ? foldsOf(tree).open.delete(b.id) : foldsOf(tree).open.add(b.id); hidePop(); render(); } },
-    pi(isOpen ? "chevron-down" : "chevron-right"), el("span", { class: "b" }, b.name), b.isMain ? null : deltas(b.first, true),
-    el("span", { class: "m" }, `${b.isMain ? "older " : ""}${points(run.length)}${merged ? ", in main" : ""}`));
-  const reopen = !b.isMain && !merged && b.state === "archived" ? iconBtn("git-branch", "Reopen this branch", () => { tree.branches[b.id].state = "open"; save(tree); render(); }) : null;
-  return el("div", { class: "nkd-br-branch", "data-open": String(isOpen), "data-first": run[0].id }, toggle, reopen);
+function branchActions(tree, b) {
+  if (b.id === tree.mainBranch) return null;
+  const set = (state) => () => { b.state = state; save(tree); render(); };
+  return el("span", { class: "acts" }, iconBtn("git-merge", "Merge into main", () => mergeDialog(tree, b.id).catch(fail)),
+    b.state === "archived" ? iconBtn("git-branch", "Reopen this branch", set("open")) : iconBtn("archive", "Archive this branch", set("archived")));
 }
 
-function card(tree, v, cursorId) {
+// One row for a branch above the point it left from, for the points a merge brought in, or for main's older ones.
+function foldRow(tree, r) {
+  const st = foldsOf(tree), what = r.kind === "merged" ? `${r.count} merged` : r.kind === "older" ? `${r.count} older ${r.count === 1 ? "point" : "points"}` : points(r.count);
+  const arrow = pi(r.open ? "chevron-down" : "chevron-right");
+  const toggle = el("button", { type: "button", class: "tog", "aria-expanded": String(r.open), onclick: () => { r.open ? st.open.delete(r.key) : st.open.add(r.key); hidePop(); render(); } },
+    r.kind === "older" ? null : branchTag(r.name, r.tone), el("span", { class: "m" }, `${what}${r.inside && !r.open ? `, ${r.inside} more ${r.inside === 1 ? "branch" : "branches"}` : ""}${r.from ? `, from ${r.from.no}` : ""}`), arrow);
+  const b = r.kind === "branch" && tree.branches[r.branch];
+  return el("div", { class: `nkd-br-fold${b?.state === "archived" ? " archived" : ""}` }, toggle, b ? branchActions(tree, b) : null);
+}
+
+const picture = (img) => { const im = el("img", { class: "nkd-br-pic", src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "", loading: "lazy" }); im.onerror = () => im.remove(); return im; };
+
+function card(tree, v, cursorId, row = {}) {
   const r = v.results.find((x) => x.id === picked.get(v.id)) || v.results.at(-1);
   const isCur = v.id === cursorId || v.results.some((x) => x.id === cursorId), isOpen = tree.open === v.id, isExp = expanded.has(v.id);
-  const name = el("span", { class: "nkd-br-name", title: "Double-click to name" }, el("b", { class: "nkd-br-no" }, v.no), v.name ? ` ${v.name}` : "");
+  const name = el("span", { class: "nkd-br-name", title: "Double-click to name" }, describe(v)), pic = !isExp && bestImage(r);
   name.addEventListener("dblclick", (e) => { e.stopPropagation(); rename(tree, v, name); });
   const failed = v.results.some((x) => x.status === "error"), busy = v.results.some((x) => x.status === "running" || x.status === "queued");
-  const head = el("div", { class: "nkd-br-head" }, name, deltas(v),
+  const head = el("div", { class: "nkd-br-head" }, row.only ? branchTag(row.only.name, row.only.tone) : pointNo(tree, v, row.long), row.only?.from ? el("span", { class: "nkd-br-of" }, `from ${row.only.from.no}`) : null, name, isCur ? el("span", { class: "nkd-br-here" }, "You are here") : null, el("span", { class: "sp" }), row.only && tree.branches[row.only.branch] ? branchActions(tree, tree.branches[row.only.branch]) : null, deltas(v),
     v.results.length > 1 ? el("span", { class: "nkd-br-count", title: `${v.results.length} results` }, `×${v.results.length}`) : null,
     busy ? el("span", { class: "nkd-br-state spin", title: "Generating" }, pi("loader-circle")) : failed ? el("span", { class: "nkd-br-state err", title: "A run failed" }, pi("triangle-alert")) : null,
-    v.was ? mark("git-merge", `Merged into main from ${v.was}`) : null,
+    row.from ? mark("git-merge", `${row.from} was merged into main here`) : null,
     v.agent ? mark("bot", `Changed by an agent: ${v.reason || "no reason given"}`) : null,
     v.external ? mark(v.proposal ? "copy" : "pencil", v.proposal ? `Proposal: ${v.file}` : `Changed outside the canvas: ${v.file}`) : null,
-    isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : isCur ? el("span", { class: "nkd-br-now", title: "Where the canvas is", role: "img", "aria-label": "Where the canvas is" }) : null,
+    isOpen ? mark("bookmark", "Open checkpoint: new runs join it", "warn") : null,
     el("button", { type: "button", class: "nkd-br-icon star", "aria-label": `Restore ${label(v)} on this canvas`, title: "Replace this canvas with this version",
       onclick: (e) => { e.stopPropagation(); restoreHere(tree, v, r).catch(fail); } }, pi("history")),
     el("button", { type: "button", class: `nkd-br-icon star${v.favorite ? " on" : ""}`, "aria-pressed": String(v.favorite), "aria-label": v.favorite ? "Remove from favorites" : "Add to favorites",
-      onclick: (e) => { e.stopPropagation(); v.favorite = !v.favorite; save(tree); render(); } }, pi("star", v.favorite)));
+      onclick: (e) => { e.stopPropagation(); v.favorite = !v.favorite; save(tree); render(); } }, pi("star", v.favorite)),
+    pic && (pic.thumb || isPicture(pic)) ? picture(pic) : null);
   head.addEventListener("mouseenter", () => { if (!isExp) showPop(v, c); });
   head.addEventListener("mouseleave", hidePop);
-  const c = el("article", { class: `nkd-br-card${isCur ? " cur" : ""}${isOpen ? " open" : ""}${isExp ? " exp" : ""}`, "data-id": v.id, tabindex: 0 }, head);
+  const c = el("article", { class: `nkd-br-card${row.lane ? " off" : ""}${row.only?.state === "archived" ? " archived" : ""}${isCur ? " cur" : ""}${isOpen ? " open" : ""}${isExp ? " exp" : ""}`, "data-id": v.id, tabindex: 0 }, head);
   if (isExp) c.append(changeList(v) || "",
     el("div", { class: "nkd-br-thumbs", role: "listbox", "aria-label": `Results of ${label(v)}` }, v.results.map((x, i) => {
       const img = bestImage(x);
@@ -895,13 +949,13 @@ function showPop(v, anchor) {
   const r = v.results.find((x) => x.id === picked.get(v.id)) || v.results.at(-1), img = bestImage(r);
   pop.replaceChildren(...[
     img ? el("img", { src: img.thumb ? thumbURL(img.thumb) : viewURL(img), alt: "" }) : null,
-    el("div", { class: "t" }, label(v)),
-    deltas(v),
+    el("div", { class: "t" }, pointNo(current, v, true), v.name ? ` ${v.name}` : "", el("span", { class: "m" }, ` · ${ago(v.created)}`)),
     startsBranch(v),
     v.was ? el("div", { class: "m" }, `Merged into main from ${v.was}`) : null,
-    el("div", { class: "m" }, `${ago(v.created)}, ${v.results.length} result${v.results.length === 1 ? "" : "s"}${r ? `, ${STATUS[r.status] || r.status}` : ""}`),
+    el("div", { class: "m" }, `${v.results.length} result${v.results.length === 1 ? "" : "s"}${r ? `, ${STATUS[r.status] || r.status}` : ""}`),
     r?.seeds.length ? el("div", { class: "m mono" }, r.seeds.map((s) => `${s.key} ${s.value}`).join(", ")) : null,
     changeList(v),
+    deltas(v, true),
     el("div", { class: "m hint" }, anchor.closest?.("dialog") ? "Click to find it in the panel" : "Click to see all results and actions")].filter(Boolean));
   pop.hidden = false;
   const side = root.getBoundingClientRect(), a = anchor.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
@@ -912,54 +966,91 @@ function showPop(v, anchor) {
 }
 function hidePop() { if (pop) pop.hidden = true; }
 
-function applyFilter() {
-  if (!root || !current) return;
-  // A search shows matches from every branch, with no rows; without one, old branches stay folded.
-  for (const b of root.querySelectorAll(".nkd-br-branch, .nkd-br-bhead")) b.hidden = !!filter;
-  for (const run of root.querySelectorAll(".nkd-br-run")) run.hidden = !filter && run.dataset.open !== "true";
-  for (const c of root.querySelectorAll(".nkd-br-card")) {
-    const v = findVersion(current, c.dataset.id);
-    c.hidden = !!filter && !`${label(v)} ${JSON.stringify(Object.keys(v.prompt || {}).length ? v.prompt : v.workflow.nodes.map((n) => n.widgets_values))}`.toLowerCase().includes(filter);
+// The list: the rows historyRows works out or, while searching, every version that matches.
+function paintList(list) {
+  const tree = current, cursorId = cursors.get(activeWorkflow()) ?? tree.cursor;
+  const hist = el("div", { class: "nkd-br-history" });
+  list.replaceChildren(hist);
+  drawn = null;
+  if (filter) {
+    const text = (v) => `${label(v)} ${describe(v)} ${JSON.stringify(Object.keys(v.prompt || {}).length ? v.prompt : v.workflow.nodes.map((n) => n.widgets_values))}`.toLowerCase();
+    const found = tree.versions.filter((v) => text(v).includes(filter)).sort((a, b) => b.created - a.created);
+    hist.append(...(found.length ? found.map((v) => card(tree, v, cursorId, { long: true })) : [el("p", { class: "nkd-br-none" }, "No version matches.")]));
+    return;
   }
+  const st = foldsOf(tree, cursorId);
+  let h = historyRows(tree, st.cur, st.open);
+  if (st.show) {                                        // open what hides the version the canvas is on, or one picked in the map
+    const keys = h.where.get(st.show) || [];
+    st.show = null;
+    if (keys.some((k) => !st.open.has(k))) { keys.forEach((k) => st.open.add(k)); h = historyRows(tree, st.cur, st.open); }
+  }
+  const day = (t) => { const d = new Date(t), n = new Date(); const ago = Math.round((new Date(n.toDateString()) - new Date(d.toDateString())) / 864e5); return ago === 0 ? "Today" : ago === 1 ? "Yesterday" : d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: d.getFullYear() === n.getFullYear() ? undefined : "numeric" }); };
+  const draw = { head: (r) => branchHead(tree, r), fold: (r) => foldRow(tree, r), point: (r) => card(tree, r.v, h.rows[0].empty ? null : cursorId, r),
+    day: (r) => el("div", { class: "nkd-br-day" }, day(r.at)), from: (r) => el("div", { class: "nkd-br-from" }, `started from ${label(r.v).length > 40 ? r.v.no : label(r.v)}`),
+    empty: () => el("div", { class: "nkd-br-new" }, el("span", {}, "No points yet. Your next change goes here."), el("span", { class: "nkd-br-here" }, "You are here")) };
+  const els = h.rows.map((r) => draw[r.t](r)), svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("aria-hidden", "true");
+  for (const g of h.groups) { els[g.from].classList.add("first"); els[g.to].classList.add("last"); }
+  const xs = h.rows.map((r) => LANES[r.lane || 0]);
+  h.rows.forEach((r, i) => els[i].style.setProperty("--gut", `${xs[i] + 18}px`));
+  hist.append(...els, svg);
+  drawn = { h, els, svg, hist, xs };
   drawGraph();
 }
 
-// Main's line is the first column and each open branch has a lane of its own. Only points shown as cards are
-// joined; folded branches leave a small dot where they are.
+const LANES = [20, 44];                // main's line, and the one beside it
+
+// A change of lane, like a track on a circuit board: straight, a short diagonal around `at`, straight again.
+function switchLane(x0, y0, x1, y1, at) {
+  const R = 5, half = 7, up = y1 < y0 ? -1 : 1, right = Math.sign(x1 - x0), len = Math.hypot(x1 - x0, 2 * half), dx = (Math.abs(x1 - x0) / len) * R * right, dy = ((2 * half) / len) * R * up;
+  const a = at - half * up, b = at + half * up;                                             // where each corner would be
+  return `M${x0} ${y0} V${a - R * up} Q${x0} ${a} ${x0 + dx} ${a + dy} L${x1 - dx} ${b - dy} Q${x1} ${b} ${x1} ${b + R * up} V${y1}`;
+}
+let drawn = null;                      // the rows on screen and the drawing beside them
+
+// Two lanes, and how the line changes between them tells the story: out and back in is a merge, and main's own lane
+// is empty meanwhile; only out is a branch that was left. Time goes up: a branch that was left is an exit, up and out of its point, with no way back. Dots are filled; the ring is where the canvas is.
 function drawGraph() {
-  const hist = root?.querySelector(".nkd-br-history"), svg = hist?.querySelector("svg");
-  if (!svg || !current) return;
-  const { lane, count } = lanes(current);
-  const w = Math.max(26, count * 14 + 14), NS = svg.namespaceURI;
-  hist.style.paddingLeft = w + "px";
-  svg.setAttribute("width", w); svg.setAttribute("height", hist.scrollHeight); svg.replaceChildren();
-  const cards = new Map([...hist.querySelectorAll(".nkd-br-card")].filter((c) => !c.hidden && !c.closest(".nkd-br-run[hidden]")).map((c) => [c.dataset.id, c]));
-  const x = (v) => 10 + lane.get(v.id) * 14, y = (v) => cards.get(v.id).offsetTop + 15;
-  const color = (v) => `var(--nkd-br-lane-${laneVar(lane.get(v.id))})`;
+  if (!drawn?.hist.isConnected) return;
+  const { h, els, svg, hist, xs } = drawn;
+  svg.replaceChildren(); svg.setAttribute("width", Math.max(...xs) + 12); svg.setAttribute("height", hist.scrollHeight);
   const add = (tag, a) => { const n = document.createElementNS(NS, tag); for (const k in a) n.setAttribute(k, a[k]); svg.append(n); };
-  for (const v of current.versions) {
-    const p = v.parent && findVersion(current, v.parent);
-    if (!p || !cards.has(v.id) || !cards.has(p.id)) continue;
-    const x0 = x(p), y0 = y(p), x1 = x(v), y1 = y(v);
-    const dir = y1 < y0 ? -1 : 1, bend = y0 + dir * Math.min(30, Math.abs(y1 - y0));
-    add("path", { d: `M${x0} ${y0} C${x1} ${y0 + dir * 18},${x1} ${y0 + dir * 18},${x1} ${bend} L${x1} ${y1}`, fill: "none", stroke: color(v), "stroke-width": 1.6, "stroke-dasharray": current.open === v.id ? "3 3" : "none" });
+  // The middle of a row's first line: an open point is taller than that.
+  const half = (i) => { const line = h.rows[i].t === "point" ? els[i].querySelector(".nkd-br-head") : null; return line ? line.offsetTop + line.offsetHeight / 2 : els[i].offsetHeight / 2; };
+  const y = (i) => els[i].offsetTop + half(i), low = (i) => els[i].offsetTop + els[i].offsetHeight - half(i);
+  const path = (d, tone) => add("path", { d, fill: "none", stroke: toneVar(tone), "stroke-width": 2, "stroke-dasharray": tone === LEFT ? "3 4" : "none" });
+  const away = [];                       // where main's line is at the side
+  const [a, b] = LANES, HALF = 18;       // half the way to the next row
+  for (const g of h.groups) {
+    const first = h.rows[g.from].t === "fold" && h.rows[g.from].open && g.kind === "branch" ? g.from + 1 : g.from, last = low(g.to), tip = g.parent === undefined ? null : y(g.parent);
+    if (y(g.to) > y(first)) path(`M${b} ${y(first)} V${last}`, g.tone);
+    if (tip === null) continue;          // it left a point that is already beside the line: its row says which
+    if (g.kind === "merged") {
+      const next = h.rows.findIndex((r, i) => i > g.to && !r.lane && (r.t === "point" || r.t === "fold"));
+      const up = Math.max(tip, y(first) - 2 * HALF), down = Math.min(last + 2 * HALF, next < 0 ? Infinity : y(next));
+      path(switchLane(a, up, b, y(first), y(first) - HALF), g.tone);
+      path(switchLane(b, last, a, down, last + HALF), g.tone);
+      away.push([up, down]);
+    } else {
+      const beside = h.lines.some((l) => l.from < g.parent && g.parent <= l.to);             // main is already drawn up to here
+      path(switchLane(a, beside ? Math.min(tip, last + HALF + 12) : tip, b, last, last + HALF), g.tone);
+    }
   }
-  for (const r of hist.querySelectorAll('.nkd-br-branch[data-open="false"]')) {
-    const v = findVersion(current, r.dataset.first);
-    if (v && !r.hidden) add("circle", { cx: x(v), cy: r.offsetTop + r.offsetHeight / 2, r: 2.5, fill: color(v) });
+  for (const l of h.lines) {
+    if (l.to <= l.from) continue;
+    let from = y(l.from);
+    for (const [up, down] of away.filter(([up]) => up >= y(l.from) && up < y(l.to)).sort((p, q) => p[0] - q[0])) { if (up > from) path(`M${a} ${from} V${up}`, l.tone); from = down; }
+    if (y(l.to) > from) path(`M${a} ${from} V${y(l.to)}`, l.tone);
   }
-  for (const v of current.versions) {
-    const c = cards.get(v.id);
-    if (!c) continue;
-    const p = v.parent && findVersion(current, v.parent), start = p && p.branch !== v.branch;
-    add("circle", { cx: x(v), cy: y(v), r: c.classList.contains("cur") ? 5.5 : start ? 4.5 : 3.5, fill: current.open === v.id ? "var(--background)" : color(v), stroke: color(v), "stroke-width": 1.6 });
-    const hit = document.createElementNS(NS, "circle");
-    for (const [k, val] of Object.entries({ cx: x(v), cy: y(v), r: 9, fill: "transparent", class: "hit" })) hit.setAttribute(k, val);
-    hit.addEventListener("mouseenter", () => { if (!expanded.has(v.id)) showPop(v, c); });
-    hit.addEventListener("mouseleave", hidePop);
-    hit.addEventListener("click", () => c.click());
-    svg.append(hit);
-  }
+  h.rows.forEach((r, i) => {
+    if ((r.t !== "point" && r.t !== "fold" && r.t !== "empty") || (r.t === "fold" && r.open)) return;
+    const c = { cx: xs[i], cy: y(i) }, color = toneVar(r.tone), hollow = { fill: "var(--nkd-br-bg)", stroke: color };
+    if (r.t === "empty") add("circle", { ...c, r: 5, ...hollow, "stroke-width": 2, "stroke-dasharray": "3 2" });
+    else if (els[i].classList.contains("cur")) { add("circle", { ...c, r: 9, ...hollow, "stroke-width": 1.5 }); add("circle", { ...c, r: 5.5, fill: color }); }
+    else if (r.t === "fold" || current.open === r.v.id) add("circle", { ...c, r: 4.5, ...hollow, "stroke-width": 2 });
+    else add("circle", { ...c, r: 4.5, fill: color });
+  });
 }
 
 let renderQueued = false;
@@ -1003,39 +1094,26 @@ function paint() {
       el("button", { type: "button", role: "radio", "aria-checked": String(mode === "checkpoints"), class: mode === "checkpoints" ? "on" : "", onclick: setMode("checkpoints"),
         title: "Runs collect in the open checkpoint. Save it when you reach something worth keeping." }, "Checkpoints")),
     el("label", { class: "nkd-br-search" }, pi("search"), el("input", { type: "search", value: filter, placeholder: "Search versions and prompts", "aria-label": "Search versions and prompts",
-      oninput: (e) => { filter = e.target.value.trim().toLowerCase(); applyFilter(); } })));
+      oninput: (e) => { filter = e.target.value.trim().toLowerCase(); hidePop(); paintList(root.querySelector(".nkd-br-list")); } })));
 
   const list = el("div", { class: "nkd-br-list" });
+  let rowsReady = false;
   if (state.loading) list.append(el("div", { class: "nkd-br-empty", role: "status" }, el("p", {}, "Loading history")));
   else if (state.error) list.append(el("div", { class: "nkd-br-empty", role: "alert" }, pi("triangle-alert"), el("p", {}, "This history could not be opened."), el("p", { class: "small" }, state.error)));
   else if (!tree || !tree.versions.length) {
     list.append(el("div", { class: "nkd-br-empty" }, pi("git-branch"), el("p", {}, "Run this workflow to start its tree."),
       el("p", { class: "small" }, "Each run is kept with its settings, seed and preview. Pick a result and press Restore here to go back to it.")));
   } else {
-    const cursorId = cursors.get(activeWorkflow()) ?? tree.cursor;
-    const hist = el("div", { class: "nkd-br-history" }, document.createElementNS("http://www.w3.org/2000/svg", "svg"));
-    // Branches being worked on show every point, then main (its newest points), then the rest folded.
-    const all = branchList(tree), st = foldsOf(tree, cursorId), main = all.find((b) => b.isMain);
-    const fold = (b, run) => {
-      const isOpen = st.open.has(b.id);
-      hist.append(branchRow(tree, b, run, isOpen), el("div", { class: "nkd-br-run", "data-open": String(isOpen), hidden: !isOpen }, run.map((x) => card(tree, x, cursorId))));
-    };
-    for (const b of all.filter((x) => x.active)) hist.append(branchHead(tree, b), ...b.points.map((v) => card(tree, v, cursorId)));
-    if (main) {
-      hist.append(branchHead(tree, main), ...main.points.slice(0, MAIN_SHOWN).map((v) => card(tree, v, cursorId)));
-      if (main.points.length > MAIN_SHOWN) fold(main, main.points.slice(MAIN_SHOWN));
-    }
-    for (const b of all.filter((x) => !x.isMain && !x.active)) fold(b, b.points);
-    list.append(hist);
+    rowsReady = true;
   }
   const total = tree ? tree.versions.reduce((n, v) => n + v.results.length, 0) : 0;
   const foot = el("div", { class: "nkd-br-foot" }, tree ? `${tree.versions.length} versions, ${total} results` : "No tree linked to this workflow");
 
   const scroll = root.querySelector(".nkd-br-list")?.scrollTop || 0;
   root.replaceChildren(head, list, foot);
+  if (rowsReady) paintList(list);
   list.scrollTop = scroll;
   if (keep) { const i = root.querySelector(keep.sel); i?.focus(); i?.setSelectionRange?.(keep.a, keep.b); }
-  applyFilter();
 }
 
 /* ---------------- styles ---------------- */
@@ -1069,10 +1147,10 @@ const CSS = `
 .nkd-br-search input{flex:1;min-width:0;padding:6px 0;border:0;background:none;color:var(--foreground);outline:none;font:inherit}
 .nkd-br-search:focus-within{outline:1px solid var(--ring)}
 .nkd-br-list{flex:1;min-height:0;overflow:auto}
-.nkd-br-history,.nkd-br-dialog.map{--nkd-br-lane-0:var(--muted-foreground);--nkd-br-lane-1:var(--primary);--nkd-br-lane-2:color-mix(in oklab,var(--primary) 50%,var(--foreground));--nkd-br-lane-3:color-mix(in oklab,var(--primary) 50%,var(--muted-foreground));--nkd-br-lane-4:color-mix(in oklab,var(--primary) 25%,var(--muted-foreground))}
-.nkd-br-history{position:relative;padding:8px 8px 16px 0}
-.nkd-br-history>svg{position:absolute;left:0;top:0;pointer-events:none;overflow:visible}
-.nkd-br-history>svg .hit{pointer-events:all;cursor:pointer}
+.nkd-br,.nkd-br-dialog{--nkd-br-bg:var(--background);--nkd-br-tone-0:var(--primary);--nkd-br-tone-1:var(--warning);--nkd-br-tone-2:var(--muted-foreground)}
+.nkd-br-list{background:var(--nkd-br-bg);container-type:inline-size}
+.nkd-br-history{position:relative;padding:0 8px 16px}
+.nkd-br-history>svg{position:absolute;left:8px;top:0;pointer-events:none;overflow:visible}
 .nkd-br-dialog.map[open]{display:flex;flex-direction:column;width:min(980px,96vw);height:88vh;max-height:88vh}
 .nkd-br-maplegend{position:sticky;top:0;z-index:3;display:flex;flex-wrap:wrap;gap:6px 16px;padding:10px 16px;background:var(--popover);border-bottom:1px solid var(--border);font-size:var(--text-xs);color:var(--muted-foreground)}
 .nkd-br-maplegend .lg{display:inline-flex;align-items:center;gap:6px}
@@ -1099,26 +1177,56 @@ const CSS = `
 .nkd-br-empty p{margin:0}
 .nkd-br-empty .nkd-br-svg{width:28px;height:28px}
 .nkd-br-empty .small{font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
-.nkd-br-card{position:relative;margin-bottom:2px;padding:4px 8px;border:1px solid transparent;border-radius:var(--radius-lg);cursor:pointer}
+.nkd-br-card{position:relative;padding:3px 8px 3px var(--gut,8px);border:1px solid transparent;border-radius:var(--radius-lg);cursor:pointer}
 .nkd-br-card:hover{background:color-mix(in oklab,var(--accent) 40%,transparent)}
 .nkd-br-card.cur{background:color-mix(in oklab,var(--accent) 60%,transparent)}
 .nkd-br-card.open{border:1px dashed var(--warning)}
 .nkd-br-card[hidden]{display:none}
 .nkd-br-card:focus-visible,.nkd-br button:focus-visible,.nkd-br summary:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
-.nkd-br-head{display:flex;align-items:center;gap:6px;min-width:0}
-.nkd-br-name{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-weight:var(--font-weight-medium)}
+.nkd-br-head{display:flex;align-items:center;gap:8px;min-width:0;height:28px}
+.nkd-br-card.off:not(.cur) .nkd-br-name{color:var(--muted-foreground)}
+.nkd-br-here{flex:none;color:var(--foreground);font-size:var(--text-xs)}
+@container (max-width:430px){.nkd-br-head .nkd-br-here,.nkd-br-bhead .wide{display:none}}
+.nkd-br-pic{flex:none;width:26px;height:26px;border-radius:var(--radius-sm);object-fit:cover;outline:1px solid var(--border);outline-offset:-1px}
+.nkd-br-name{flex:0 1 auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .nkd-br-rename{width:100%;padding:1px 4px;border:1px solid var(--ring);border-radius:var(--radius-sm);background:var(--input);color:var(--foreground);font:inherit}
-.nkd-br-no{font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums}
-.nkd-br-branch{display:flex;align-items:center;gap:4px;margin:2px 0;border-radius:var(--radius-md)}
-.nkd-br-branch:hover{background:color-mix(in oklab,var(--accent) 40%,transparent)}
-.nkd-br-branch[hidden],.nkd-br-run[hidden],.nkd-br-bhead[hidden]{display:none}
-.nkd-br-branch .tog{display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:6px 8px;border:0;background:none;color:var(--foreground);font:inherit;text-align:left;cursor:pointer}
-.nkd-br-branch .b,.nkd-br-bhead .b{flex:none;font-weight:var(--font-weight-medium);white-space:nowrap;max-width:60%;overflow:hidden;text-overflow:ellipsis}
-.nkd-br-branch .m,.nkd-br-bhead .m{margin-left:auto;color:var(--muted-foreground);font-size:var(--text-xs);white-space:nowrap}
-.nkd-br-bhead{display:flex;align-items:center;gap:8px;margin:10px 0 2px;padding:2px 8px}
-.nkd-br-bhead .m{margin-left:0}
-.nkd-br-bhead .acts{margin-left:auto;display:flex}
-.nkd-br-bhead .nkd-br-icon,.nkd-br-branch .nkd-br-icon{width:24px;height:24px}
+.nkd-br-no{flex:none;font-weight:600;font-variant-numeric:tabular-nums}
+.nkd-br-card.off:not(.cur) .nkd-br-no{color:var(--muted-foreground);font-weight:var(--font-weight-medium)}
+.nkd-br-head .sp{flex:1}
+.nkd-br-pop .nkd-br-no{color:inherit;font-size:inherit}
+.nkd-br-card.off{padding-top:0;padding-bottom:0}
+.nkd-br-history>.first{margin-top:10px}
+.nkd-br-history>.last{margin-bottom:10px}
+.nkd-br-of{flex:none;color:var(--muted-foreground);font-size:var(--text-xs)}
+.nkd-br-card.archived .nkd-br-tag{opacity:.6}
+.nkd-br-head .nkd-br-tag{flex:none;max-width:40%}
+.nkd-br-head .acts{display:flex}
+.nkd-br-card:not(:hover,:focus-within) .acts{display:none}
+.nkd-br-fold{display:flex;align-items:center;height:30px;padding:0 8px 0 var(--gut);border-radius:var(--radius-lg)}
+.nkd-br-fold:hover{background:color-mix(in oklab,var(--accent) 40%,transparent)}
+.nkd-br-fold.archived .nkd-br-tag{opacity:.6}
+.nkd-br-fold .tog{display:flex;align-items:center;gap:8px;flex:1;min-width:0;height:100%;padding:0;border:0;background:none;color:var(--muted-foreground);font:inherit;text-align:left;cursor:pointer}
+.nkd-br-fold .acts{display:flex}
+.nkd-br-fold:not(:hover,:focus-within) .acts{display:none}
+.nkd-br-day{padding:10px 8px 4px var(--gut);color:var(--muted-foreground);font-size:var(--text-xs)}
+.nkd-br-from{display:flex;align-items:center;gap:8px;margin:8px 8px 0;color:var(--muted-foreground);font-size:var(--text-xs);white-space:nowrap}
+.nkd-br-from::after{content:"";flex:1;height:1px;background:var(--border)}
+.nkd-br-new{display:flex;align-items:center;justify-content:space-between;gap:8px;height:36px;padding:0 8px 0 var(--gut);border:1px dashed var(--border);border-radius:var(--radius-lg);color:var(--muted-foreground);font-size:var(--text-xs)}
+.nkd-br-new span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nkd-br-none{margin:24px 0;text-align:center;color:var(--muted-foreground)}
+.nkd-br-warn{display:flex;gap:8px;padding:8px 12px;border-radius:var(--radius-md);background:color-mix(in oklab,var(--warning) 12%,transparent)}
+.nkd-br-dialog .nkd-br-warn{color:var(--foreground)}
+.nkd-br-warn .nkd-br-svg{margin-top:3px;color:var(--warning)}
+.nkd-br-pair .nkd-br-pic{width:100%;height:200px;object-fit:contain;background:var(--secondary)}
+.nkd-br-dialog.review .nkd-br-noimg{height:200px;aspect-ratio:auto}
+.nkd-br-tag{display:inline-flex;align-items:center;gap:6px;min-width:0;height:20px;padding:0 6px;border-radius:var(--radius-sm);background:color-mix(in oklab,var(--tone) 20%,transparent);font-size:var(--text-xs)}
+.nkd-br-card.off:not(.cur) .nkd-br-tag,.nkd-br-fold .nkd-br-tag{color:var(--muted-foreground)}
+.nkd-br-tag .nkd-br-svg{width:12px;height:12px;color:var(--tone)}
+.nkd-br-tag .b{min-width:0;font-weight:var(--font-weight-medium);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nkd-br-fold .m,.nkd-br-bhead .m{display:flex;flex-shrink:1000;gap:8px;min-width:0;overflow:hidden;color:var(--muted-foreground);font-size:var(--text-xs);white-space:nowrap}
+.nkd-br-bhead .ahead{color:var(--foreground)}
+.nkd-br-bhead{display:flex;align-items:center;gap:8px;min-height:32px;margin:8px 0 2px;padding:0 8px}
+.nkd-br-bhead .acts{flex:none;margin-left:auto;display:flex}
 .nkd-br-split{display:flex;flex-direction:column;gap:10px}
 .nkd-br-splitrow{display:flex;gap:12px;align-items:center}
 .nkd-br-splitrow .pic{flex:none;width:64px;height:64px;display:grid;place-items:center;overflow:hidden;border-radius:var(--radius-md);background:var(--secondary);color:var(--muted-foreground);font-size:var(--text-xs)}
@@ -1130,10 +1238,12 @@ const CSS = `
 .nkd-br-field{width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--input);color:var(--foreground);font:inherit}
 .nkd-br-field:focus{outline:none;border-color:var(--ring)}
 .nkd-br-fieldrow{display:flex;flex-direction:column;gap:6px;color:var(--muted-foreground)}
-.nkd-br-deltas{display:inline-flex;gap:6px;font-size:var(--text-xs);font-variant-numeric:tabular-nums;white-space:nowrap}
-.nkd-br-deltas span,.nkd-br-chg .g{color:var(--muted-foreground)}
+.nkd-br-deltas{display:inline-flex;flex:none;gap:4px;font-size:var(--text-xs);font-variant-numeric:tabular-nums;white-space:nowrap}
+.nkd-br-chip{display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 5px;border-radius:var(--radius-sm);background:color-mix(in oklab,var(--muted) 60%,transparent);color:var(--muted-foreground)}
+.nkd-br-chip .nkd-br-svg{width:12px;height:12px}
+.nkd-br-chg .g{color:var(--muted-foreground)}
 .nkd-br-chg .g{flex:none;width:1ch;text-align:center}
-.nkd-br-pop .nkd-br-deltas{margin:2px 0}
+.nkd-br-pop .nkd-br-deltas{display:flex;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)}
 .nkd-br-count{font-size:var(--text-xs);color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 .nkd-br-state{display:grid;place-items:center;color:var(--muted-foreground)}
 .nkd-br-state.err{color:var(--destructive)}
@@ -1142,6 +1252,8 @@ const CSS = `
 .nkd-br-icon.star:not(.on){opacity:0}
 .nkd-br-card:hover .nkd-br-icon.star,.nkd-br-icon.star:focus-visible{opacity:1}
 .nkd-br-head .nkd-br-icon{width:24px;height:24px}
+/* The row's buttons take no room until they show, so the name and the chips have it. */
+.nkd-br-card:not(:hover,:focus-within) .nkd-br-head .nkd-br-icon.star:not(.on){width:0;margin-left:-6px;overflow:hidden}
 .nkd-br-pop{position:fixed;z-index:1100;width:260px;padding:12px;border-radius:var(--radius-lg);background:var(--popover);color:var(--foreground);box-shadow:var(--shadow-lg);pointer-events:none;font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
 .nkd-br-pop[hidden]{display:none}
 .nkd-br-pop img{display:block;width:100%;max-height:260px;object-fit:contain;margin-bottom:8px;border-radius:var(--radius-md);outline:1px solid var(--border);outline-offset:-1px}
@@ -1150,7 +1262,6 @@ const CSS = `
 .nkd-br-pop .mono{font-family:ui-monospace,Consolas,monospace}
 .nkd-br-pop .hint{margin-top:6px}
 .nkd-br-pop .nkd-br-chg{margin-top:6px}
-.nkd-br-now{flex:none;width:8px;height:8px;border-radius:50%;background:var(--primary)}
 .nkd-br-mark{flex:none;display:grid;place-items:center;color:var(--muted-foreground)}
 .nkd-br-mark.warn{color:var(--warning)}
 .nkd-br-chg{display:flex;flex-direction:column;gap:2px;margin:6px 0 0;padding:0;list-style:none;font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
@@ -1191,6 +1302,27 @@ const CSS = `
 .nkd-br-dialog .nkd-br-icon{border:0}
 .nkd-br-dialog .nkd-br-btn{min-height:32px}
 .nkd-br-dialog .nkd-br-btn:focus-visible,.nkd-br-dialog .nkd-br-icon:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
+.nkd-br-dialog.review{width:min(640px,94vw)}
+.nkd-br-dialog.review[open]{display:flex;flex-direction:column}
+.nkd-br-dialog.review .nkd-br-dbody{flex:1;min-height:0;gap:16px}
+.nkd-br-dialog.review .why{color:var(--foreground);overflow-wrap:anywhere}
+.nkd-br-dialog.review .sum{margin-top:-12px}
+.nkd-br-dialog.review section{display:flex;flex-direction:column;gap:8px}
+.nkd-br-dialog.review h4{display:flex;align-items:center;gap:6px;margin:0}
+.nkd-br-dialog.review ul{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}
+.nkd-br-dialog.review li{padding:8px 12px;border-radius:var(--radius-md);background:var(--secondary)}
+.nkd-br-dialog.review .n{display:flex;align-items:baseline;gap:8px;min-width:0;overflow-wrap:anywhere}
+.nkd-br-dialog.review .n b{font-weight:var(--font-weight-medium)}
+.nkd-br-dialog.review .removed .n b{text-decoration:line-through}
+.nkd-br-dialog.review .n small,.nkd-br-dialog.review dt,.nkd-br-dialog.review .to{color:var(--muted-foreground);font-size:var(--text-xs)}
+.nkd-br-dialog.review dl{display:grid;grid-template-columns:minmax(0,120px) minmax(0,1fr);gap:4px 12px;align-items:baseline;margin:6px 0 0}
+.nkd-br-dialog.review dt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nkd-br-dialog.review dd{margin:0;max-height:160px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
+.nkd-br-dialog.review dd del,.nkd-br-dialog.review dd ins{padding:0 4px;border-radius:var(--radius-sm)}
+.nkd-br-dialog.review .to{margin:0 6px}
+.nkd-br-dialog.review .none{color:var(--muted-foreground)}
+.nkd-br-note{margin:0;padding:12px 16px 0;border-top:1px solid var(--border);color:var(--muted-foreground);font-size:var(--text-xs);line-height:var(--text-xs--line-height)}
+.nkd-br-note+.nkd-br-dfoot{border-top:0}
 .nkd-br-code{margin:0;padding:8px 12px;border-radius:var(--radius-md);background:var(--secondary);font:var(--text-xs)/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap}
 .nkd-br-check{display:flex;align-items:center;gap:8px;color:var(--muted-foreground)}
 .nkd-br-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -1214,8 +1346,9 @@ const CSS = `
 
 /* ---------------- agent channel ---------------- */
 
-// A local agent can ask the open page to change widgets and node modes (see agent_routes.py). The canvas is
-// never changed behind your back: unsaved edits are asked about first, and every change is kept as a version.
+// A local agent can read the open canvas and ask to change it (see agent_routes.py). The canvas is never changed
+// behind your back: a request is rehearsed on a copy first and applied whole or not at all, unsaved edits are
+// asked about, and every change is kept as a version.
 
 const MODE = { active: 0, mute: 2, bypass: 4 };
 const fileOf = (tab) => String(tab.path).replace(/^workflows\//, "").split("/").pop().replace(/\.json$/i, "");
@@ -1229,106 +1362,192 @@ function findTab(name) {
   return same.length === 1 ? same[0] : null;
 }
 
-// Apply what an agent asked for, in order: values, modes, and adding, connecting and removing nodes. A node
-// the agent adds can be named (`ref`) and used by later changes of the same request. A combo value the page does
-// not know yet (a file just copied into input/) gets one refresh of the node definitions, what the R key does,
-// before it counts as unknown. Changes that cannot be applied are skipped with the reason, and the rest go on.
-async function applyChanges(changes) {
-  const applied = [], skipped = [], refs = new Map(), shelf = new Map(), later = [], unknown = [];
-  const find = (x) => (typeof x === "string" && refs.has(x) ? refs.get(x) : nodeByExecId(x));
+const TITLE = 30;                     // height of a node's title bar, which sits above its position
+
+const nodesOnCanvas = () => readGraph(app.rootGraph);
+
+// The part of the canvas on screen, or null while a subgraph is open.
+function viewNow() {
+  const c = app.canvas;
+  if (!c?.ds || (c.graph && c.graph !== app.rootGraph)) return null;
+  const { scale, offset } = c.ds;
+  return [-offset[0], -offset[1], c.canvas.clientWidth / scale, c.canvas.clientHeight / scale].map(Math.round);
+}
+
+// The box a node takes, title bar included. In Nodes 2.0 the element can be taller than the node says.
+function boxOf(node) {
+  const dom = LiteGraph.vueNodesMode && node.graph === app.rootGraph ? document.querySelector(`.lg-node[data-node-id="${node.id}"]`) : null;
+  return [node.pos[0], node.pos[1] - TITLE, Math.max(node.size[0], dom?.offsetWidth || 0), Math.max(node.size[1] + TITLE, dom?.offsetHeight || 0)];
+}
+
+// Put the new nodes next to what they belong to, without covering anything: where the agent said, under `near`,
+// beside the nodes they are connected to, or in the part of the canvas on screen. Nodes that were there never move.
+function placeNew(graph, added, changes, find) {
+  const fresh = new Set(added.map((a) => a.node)), done = [], old = graph._nodes.filter((n) => !fresh.has(n));
+  // The ones with a place of their own go first, so the rest fit around them.
+  const loose = ({ c, near, node }) => (c.pos ? 0 : near ? 1 : anchorOf(c.ref ?? node.id, changes, (x) => old.find((n) => n === find(x))) ? 2 : 3);
+  for (const { node, c, near } of added.map((a) => [loose(a), a]).sort((a, b) => a[0] - b[0]).map((x) => x[1])) {
+    const size = [node.size[0], node.size[1] + TITLE], gap = 30;
+    const at = c.pos || near ? null : anchorOf(c.ref ?? node.id, changes, (x) => { const n = find(x); return n && n.graph === graph && (!fresh.has(n) || done.includes(n)) ? n : null; });
+    const beside = near || at?.node, b = beside && boxOf(beside), view = viewNow();
+    let want;
+    if (c.pos) want = [c.pos[0], c.pos[1] - TITLE];
+    else if (near || at?.steps === 0) want = [b[0], b[1] + b[3] + gap];
+    else if (at) want = [at.steps > 0 ? b[0] + b[2] + 60 + (at.steps - 1) * (size[0] + 60) : b[0] + at.steps * (size[0] + 60), b[1]];
+    else if (view) want = [view[0] + (view[2] - size[0]) / 2, view[1] + (view[3] - size[1]) / 2];
+    else { const all = old.map(boxOf); want = all.length ? [Math.min(...all.map((r) => r[0])), Math.max(...all.map((r) => r[1] + r[3])) + gap] : [0, 0]; }
+    const spot = freeSpot(want, size, [...old, ...done].map(boxOf), gap);
+    node.pos = [Math.round(spot[0]), Math.round(spot[1] + TITLE)];
+    done.push(node);
+  }
+}
+
+// Make the changes an agent asked for on `graph`, in order: values, titles, modes, and adding, connecting and
+// removing nodes. A node the agent adds can be named (`ref`) and used by later changes of the same request.
+// Runs on a copy first (`live` is then the real graph: some nodes fill their lists there only), then on the canvas.
+function applyChanges(graph, changes, live) {
+  const applied = [], skipped = [], refs = new Map(), added = [];
+  const find = (x) => (typeof x === "string" && refs.has(x) ? refs.get(x) : nodeByExecId(x, graph));
   const name = (n) => n?.title || n?.type;
-  const setWidget = (node, widget, value) => {
-    const w = node.widgets?.find((x) => x.name === widget);
+  const setWidget = (node, widget, value, peer) => {
+    const named = (n) => n?.widgets?.find((x) => x.name === widget), w = named(node), lists = [w, named(peer)].map((x) => x?.options?.values).filter(Array.isArray);
     if (!w) return { why: "widget not found" };
     let v = value;
     if (typeof w.value === "number") { v = Number(v); if (!Number.isFinite(v)) return { why: "not a number" }; }
     else if (typeof w.value === "boolean") v = v === true || v === "true";
     else v = String(v);
-    if (Array.isArray(w.options?.values) && !w.options.values.includes(v)) return { why: "not one of the options", combo: true };
+    if (lists.length && !lists.some((l) => l.includes(v))) return { why: "not one of the options", combo: true };
     w.value = v; w.callback?.(v);
     return {};
   };
-  // New nodes go in a column under the node they are near, or at the position the agent gave.
-  const place = (node, c) => {
-    const near = c.near != null ? find(c.near) : null;
-    if (c.pos) node.pos = c.pos;
-    else if (near) {
-      const y = shelf.get(near.id) ?? near.pos[1] + near.size[1] + 30;
-      node.pos = [near.pos[0], y];
-      shelf.set(near.id, y + node.size[1] + 30);
-    }
-  };
-  for (const c of changes) {
+  changes.forEach((c, index) => {
+    const skip = (why, more) => skipped.push({ index, ...c, why, ...more });
     if (c.add) {
       const node = LiteGraph.createNode(c.add);
-      if (!node) { skipped.push({ ...c, why: "unknown node type" }); continue; }
+      if (!node) return skip("unknown node type");
       if (c.title) node.title = c.title;
-      app.rootGraph.add(node);
-      place(node, c);
+      const near = c.near != null ? find(c.near) : null;
+      if (c.near != null && !near) return skip("the node in near was not found");
+      graph.add(node);
+      added.push({ node, c, near: near?.graph === graph ? near : null });
       if (c.ref) refs.set(c.ref, node);
       for (const [widget, value] of Object.entries(c.widgets || {})) {
         const r = setWidget(node, widget, value);
-        if (r.combo) later.push({ node, widget, value, c }); else if (r.why) skipped.push({ add: c.add, widget, why: r.why });
+        if (r.why) skipped.push({ index, add: c.add, widget, why: r.why, combo: r.combo });
       }
-      applied.push({ add: c.add, ref: c.ref, id: node.id, title: name(node) });
+      applied.push({ add: c.add, ref: c.ref, id: node.id, title: name(node), set: Object.keys(c.widgets || {}) });
     } else if (c.connect) {
       const { from: f, output, to: t, input } = c.connect, from = find(f), to = find(t);
-      if (!from || !to) { skipped.push({ ...c, why: "node not found" }); continue; }
+      if (!from || !to) return skip(`node not found: ${from ? t : f}`);
+      if (from.graph !== to.graph) return skip("the nodes are not in the same graph");
       const oi = from.findOutputSlot?.(output) ?? -1, ii = to.findInputSlot?.(input) ?? -1;
-      if (oi < 0) { skipped.push({ ...c, why: "output not found" }); continue; }
-      if (ii < 0) { skipped.push({ ...c, why: "input not found" }); continue; }
-      if (!from.connect(oi, to, ii)) { skipped.push({ ...c, why: "the types do not match" }); continue; }
+      if (oi < 0) return skip("output not found");
+      if (ii < 0) return skip("input not found");
+      if (!from.connect(oi, to, ii)) return skip("the types do not match");
       applied.push({ connect: `${name(from)}.${output} to ${name(to)}.${input}` });
     } else if (c.disconnect) {
       const to = find(c.disconnect.to), ii = to?.findInputSlot?.(c.disconnect.input) ?? -1;
-      if (!to || ii < 0) { skipped.push({ ...c, why: to ? "input not found" : "node not found" }); continue; }
+      if (!to || ii < 0) return skip(to ? "input not found" : `node not found: ${c.disconnect.to}`);
       to.disconnectInput(ii);
       applied.push({ disconnect: `${name(to)}.${c.disconnect.input}` });
     } else if (c.remove != null) {
       const node = find(c.remove);
-      if (!node) { skipped.push({ ...c, why: "node not found" }); continue; }
-      app.rootGraph.remove(node);
+      if (!node) return skip(`node not found: ${c.remove}`);
+      node.graph.remove(node);
       applied.push({ remove: name(node) });
     } else {
       const node = find(c.node);
-      if (!node) { skipped.push({ ...c, why: "node not found" }); continue; }
-      if (c.mode) { node.mode = MODE[c.mode]; applied.push({ node: c.node, title: name(node), mode: c.mode }); continue; }
-      const r = setWidget(node, c.widget, c.value);
-      if (r.combo) unknown.push({ node, widget: c.widget, value: c.value, c });
-      else if (r.why) skipped.push({ ...c, why: r.why });
-      else applied.push({ node: c.node, title: name(node), widget: c.widget });
+      if (!node) return skip(`node not found: ${c.node}`);
+      if (c.mode) { node.mode = MODE[c.mode]; return applied.push({ node: c.node, title: name(node), mode: c.mode }); }
+      if (c.title) { const was = name(node); node.title = c.title; return applied.push({ node: c.node, title: c.title, was }); }
+      const r = setWidget(node, c.widget, c.value, live && nodeByExecId(c.node, live));
+      if (r.why) return skip(r.why, { combo: r.combo });
+      applied.push({ node: c.node, title: name(node), widget: c.widget });
     }
-  }
-  const retry = [...unknown, ...later];
-  if (retry.length) {
-    await app.refreshComboInNodes?.().catch(() => {});
-    for (const { node, widget, value, c } of retry) {
-      const r = setWidget(node, widget, value);
-      if (r.why) skipped.push(c.add ? { add: c.add, widget, why: r.why } : { ...c, why: r.why });
-      else if (!c.add) applied.push({ node: c.node, title: name(node), widget });
-    }
-  }
+  });
+  const kept = added.filter(({ node }) => node.graph === graph);   // a request may remove what it added
+  placeNew(graph, kept, changes, find);
+  for (const a of applied) if (a.add) a.pos = [...(kept.find(({ node }) => node.id === a.id)?.node.pos ?? [])];
   return { applied, skipped, ids: Object.fromEntries([...refs].map(([k, n]) => [k, n.id])) };
+}
+
+// The nodes of a copy have the ids of the real ones: some packs clean up by id, which would hit the real node.
+function maskIds(copy) {
+  for (const n of copy._nodes) {
+    const bye = n.onRemoved;
+    if (bye) n.onRemoved = function (...a) { const id = this.id; this.id = `copy:${id}`; try { return bye.apply(this, a); } finally { this.id = id; } };
+  }
+}
+
+// Let the nodes of a copy stop their timers and drop their elements.
+function release(copy) {
+  try { copy.clear(); } catch (e) { console.warn("[NKD Branches] could not release the copy", e); }
+}
+
+// Try the whole request on a copy of the canvas that is never shown. Returns what would change, or the problems.
+// A combo value the page does not know yet (a file just copied into input/) gets one refresh of the node
+// definitions, what the R key does, before it counts as unknown.
+async function rehearse(changes) {
+  const run = () => {
+    const copy = new app.rootGraph.constructor();
+    try { return attempt(copy); } finally {
+      release(copy);
+    }
+  };
+  const attempt = (copy) => {
+    copy.configure(app.rootGraph.serialize());
+    maskIds(copy);
+    const before = readGraph(copy), { skipped, applied } = applyChanges(copy, changes, app.rootGraph);
+    if (skipped.length) return { skipped, diff: [] };
+    // Of a new node, show the values the agent chose and not every default.
+    const chose = new Map(applied.filter((a) => a.add).map((a) => [String(a.id), a.set]));
+    return { skipped, diff: canvasDiff(before, readGraph(copy)).map((n) => (n.what === "added" ? { ...n, rows: n.rows.filter((r) => r.what !== "value" || chose.get(n.id)?.includes(r.key)) } : n)) };
+  };
+  let r = run();
+  if (r.skipped.some((s) => s.combo)) { await app.refreshComboInNodes?.().catch(() => {}); r = run(); }
+  return { diff: r.diff, problems: r.skipped.map(({ combo, ...s }) => s) };
 }
 
 const graphNow = async () => { try { return await app.graphToPrompt(); } catch { return { workflow: app.rootGraph.serialize(), output: {} }; } };
 
-function confirmAgent(d) {
+const MODE_NAME = { active: "Active", mute: "Muted", bypass: "Bypassed" };
+const SECTION = [["added", "plus", "Added"], ["changed", "pencil", "Changed"], ["removed", "minus", "Removed"]];
+const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+// One value before and after. Long texts show only what changed, with a few words around it.
+function beforeAfter(r) {
+  const show = (v) => (r.what === "mode" ? MODE_NAME[v] : v === "" ? (r.what === "link" ? "not connected" : "empty") : v);
+  if (r.from === null) return r.to === "" ? el("span", { class: "none" }, "empty") : el("span", {}, show(r.to));
+  if (r.what === "value" && r.from && r.to && r.from.length + r.to.length > 60) {
+    const parts = wordDiff(r.from, r.to), cut = (s, i) => (s.length <= 90 ? s : `${i ? s.slice(0, 40).replace(/\S*$/, "") : ""}…${i < parts.length - 1 ? s.slice(-40).replace(/^\S*/, "") : ""}`);
+    return el("span", {}, parts.map((p, i) => (p.t === "=" ? cut(p.s, i) : el(p.t === "-" ? "del" : "ins", {}, p.s))));
+  }
+  return el("span", {}, el("del", { class: r.from === "" ? "none" : null }, show(r.from)), el("span", { class: "to", role: "img", "aria-label": "changes to" }, "→"), el("ins", { class: r.to === "" ? "none" : null }, show(r.to)));
+}
+
+// What canvasDiff found, as cards: nodes added, changed and removed, each with its values before and after.
+function diffView(diff, nothing) {
+  if (!diff.length) return [el("p", {}, nothing)];
+  const card = (n) => el("li", {},
+    el("div", { class: "n" }, el("b", {}, n.was || n.title), n.type !== n.title && !n.was ? el("small", {}, n.type) : null, n.twice && n.what !== "added" ? el("small", {}, `#${n.id}`) : null),
+    n.rows.length ? el("dl", {}, n.rows.map((r) => [el("dt", { title: r.key }, r.key), el("dd", {}, beforeAfter(r))])) : null);
+  const total = SECTION.map(([what]) => [what, diff.filter((n) => n.what === what).length]).filter(([, n]) => n);
+  return [el("p", { class: "sum" }, `${total.map(([what, n], i) => (i ? `${n} ${what}` : `${plural(n, "node")} ${what}`)).join(", ")}.`),
+    ...SECTION.map(([what, icon, title]) => {
+      const list = diff.filter((n) => n.what === what);
+      return list.length ? el("section", { class: what }, el("h4", {}, pi(icon), title), el("ul", {}, list.map(card))) : null;
+    }).filter(Boolean)];
+}
+
+function confirmAgent(d, diff) {
   return new Promise((resolve) => {
     const dlg = dialog("An agent wants to change this workflow");
+    dlg.el.classList.add("review");
     let choice = null;
     dlg.el.addEventListener("close", () => resolve(choice));
-    const say = (c) => {
-      if (c.add) return ["Add node", `${c.add}${c.title ? `, “${c.title}”` : ""}`];
-      if (c.connect) return ["Connect", `${c.connect.from}.${c.connect.output} to ${c.connect.to}.${c.connect.input}`];
-      if (c.disconnect) return ["Disconnect", `${c.disconnect.to}.${c.disconnect.input}`];
-      if (c.remove != null) return ["Remove node", String(c.remove)];
-      const n = nodeByExecId(c.node);
-      return [n?.title || n?.type || `node ${c.node}`, c.mode ? `mode: ${c.mode}` : `${c.widget}: ${String(c.value).slice(0, 80)}`];
-    };
-    const lines = d.changes.slice(0, 8).map((c) => el("li", {}, el("span", { class: "k" }, say(c)[0]), el("span", { class: "v" }, say(c)[1])));
-    dlg.body.append(el("p", {}, `“${d.workflow}” has edits you have not saved.${d.reason ? ` Reason: ${d.reason}` : ""}`),
-      el("ul", { class: "nkd-br-chg" }, lines, d.changes.length > 8 ? el("li", { class: "more" }, `+${d.changes.length - 8} more`) : null));
+    if (d.reason) dlg.body.append(el("p", { class: "why" }, d.reason));
+    dlg.body.append(...diffView(diff, "Every value it asks for is already set."));
+    dlg.el.insertBefore(el("p", { class: "nkd-br-note" }, `“${fileOf(activeWorkflow())}” has unsaved edits. They are kept as a version first, so you can go back.`), dlg.foot);
     const pick = (v) => () => { choice = v; dlg.close(); };
     dlg.foot.append(el("button", { type: "button", class: "nkd-br-btn", onclick: () => dlg.close() }, "Decline"),
       el("button", { type: "button", class: "nkd-br-btn", onclick: pick("tab") }, "Apply in a new tab"),
@@ -1346,41 +1565,73 @@ async function openCopy(tab) {
   await syncActive();
 }
 
+// The tab a request is about, or the answer that says why it cannot be used.
+function agentTab(d) {
+  const tab = d.workflow ? findTab(d.workflow) : activeWorkflow();
+  if (!tab) return { no: { status: "not_open", message: `“${d.workflow}” is not open in ComfyUI. Edit the file instead, or ask the user to open it.` } };
+  if (tab !== activeWorkflow()) return { no: { status: "not_active", message: `“${d.workflow}” is open in a background tab. Ask the user to switch to it.` } };
+  return { tab };
+}
+
+function readCanvas(d) {
+  const { tab, no } = agentTab(d);
+  if (no) return no;
+  const nodes = nodesOnCanvas();
+  return { status: "ok", workflow: `${fileOf(tab)}.json`, canvas: canvasMark(nodes), unsaved: !!tab.isModified, view: viewNow(), nodes };
+}
+
+const stale = (why) => ({ status: "stale", canvas: canvasMark(nodesOnCanvas()), message: `${why} Nothing was changed. Read the canvas again and prepare the request on what it has now.` });
+
 async function handleAgent(d) {
-  const tab = findTab(d.workflow);
-  if (!tab) return { status: "not_open", message: `“${d.workflow}” is not open in ComfyUI. Edit the file instead, or ask the user to open it.` };
-  if (tab !== activeWorkflow()) return { status: "not_active", message: `“${d.workflow}” is open in a background tab. Ask the user to switch to it.` };
+  const { tab, no } = agentTab(d);
+  if (no) return no;
+  const mark = canvasMark(nodesOnCanvas());
+  if (d.canvas && d.canvas !== mark) return stale("The canvas has changed since you read it.");
+  const { problems, diff } = await rehearse(d.changes);
+  if (problems.length) return { status: "rejected", applied: [], skipped: problems, canvas: mark, message: `Nothing was changed: ${plural(problems.length, "problem")} found. Fix the request and send it whole again.` };
   let where = "here";
   if (tab.isModified) {
-    where = await confirmAgent(d);
-    if (!where) return { status: "rejected", message: "The user declined the change." };
+    where = await confirmAgent(d, diff);
+    if (!where) return { status: "rejected", applied: [], skipped: [], canvas: mark, message: "The user declined the change." };
+    if (tab !== activeWorkflow()) return stale("The user switched to another workflow.");
   }
+  const moved = "The canvas changed while the request was waiting.";
+  if (canvasMark(nodesOnCanvas()) !== mark) return stale(moved);
   if (where === "tab") await openCopy(tab);
   const live = activeWorkflow();
+  const before = await graphNow();
+  if (live !== activeWorkflow() || (where === "here" && canvasMark(nodesOnCanvas()) !== mark)) return stale(moved);
+  let done, broke = null;
+  try { done = applyChanges(app.rootGraph, d.changes); } catch (e) { broke = e; }
+  if (broke || done.skipped.length) {   // it worked on the copy but not here: put the canvas back as it was
+    muteSync = true;
+    try { await app.loadGraphData(before.workflow, false, false, live); } finally { muteSync = false; }
+    await syncActive();
+    return { status: broke ? "error" : "rejected", applied: [], skipped: done?.skipped ?? [], canvas: canvasMark(nodesOnCanvas()), message: `The change failed halfway and was undone.${broke ? ` ${broke.message || broke}` : ""}` };
+  }
+  const { ids } = done, applied = done.applied.map(({ set, ...a }) => a);
   let tree = current;
   if (!tree) {
     tree = newTree((live.filename || "Untitled").replace(/\.json$/i, ""));
     trees.set(tree.id, tree); link(tree); current = tree; remember(tree, live, app.rootGraph.id);
   }
   const marked = (wf) => ({ ...wf, extra: { ...wf.extra, [MARK]: { tree: tree.id } } });
-  const before = await graphNow();
+  let from = cursors.get(live) ?? tree.cursor ?? null;
   if (before.workflow.nodes?.length && !isRecorded(tree, before.workflow))   // what the canvas had, so the change can be undone
-    addSnapshot(tree, { from: cursors.get(live) ?? tree.cursor ?? null, prompt: before.output, workflow: marked(before.workflow), name: "Before an agent change" });
-  const { applied, skipped, ids } = await applyChanges(d.changes);
-  if (!applied.length) { save(tree); render(); return { status: "rejected", applied, skipped, message: "None of the changes could be applied." }; }
+    from = addSnapshot(tree, { from, prompt: before.output, workflow: marked(before.workflow), name: "Before an agent change" }).id;
   app.rootGraph.setDirtyCanvas?.(true, true);
   track(live);
   const after = await graphNow();
-  const v = addAgent(tree, { from: cursors.get(live) ?? tree.cursor ?? null, prompt: after.output, workflow: marked(after.workflow), reason: d.reason });
+  const v = addAgent(tree, { from, prompt: after.output, workflow: marked(after.workflow), reason: d.reason });
   cursors.set(live, v.id); tree.cursor = v.id; tree.pending = null;
   save(tree); render();
-  toast("info", `An agent changed “${fileOf(tab)}”`, `${applied.length} change${applied.length === 1 ? "" : "s"}${d.reason ? `: ${d.reason}` : ""}. It is saved as ${v.no}.`);
-  return { status: "applied", applied, skipped, ids, version: label(v), where };
+  toast("info", `An agent changed “${fileOf(tab)}”`, `${plural(applied.length, "change")}${d.reason ? `: ${d.reason}` : ""}. It is saved as ${v.no}.`);
+  return { status: "applied", applied, skipped: [], ids, version: label(v), where, canvas: canvasMark(nodesOnCanvas()) };
 }
 
 async function onAgent(d) {
   let answer;
-  try { answer = await handleAgent(d); } catch (e) { console.error("[NKD Branches]", e); answer = { status: "error", message: e.message || String(e) }; }
+  try { answer = d.read ? readCanvas(d) : await handleAgent(d); } catch (e) { console.error("[NKD Branches]", e); answer = { status: "error", message: e.message || String(e) }; }
   await api.fetchApi(`/nkd-branches/agent/${d.id}/result`, { method: "POST", body: JSON.stringify(answer) });
 }
 

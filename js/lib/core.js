@@ -128,8 +128,10 @@ export function workflowKey(workflow, loose = false) {
   };
   const values = (n) => (loose && some(n.widgets_values_named) ? null : some(n.widgets_values));
   const node = (n) => [n.id, n.type, n.mode ?? 0, values(n), named(n), (n.inputs || []).map((i) => i.link ?? null)];
-  return JSON.stringify([(workflow?.nodes || []).map(node), workflow?.links ?? null,
-    (workflow?.definitions?.subgraphs || []).map((g) => [g.id, (g.nodes || []).map(node), g.links ?? null])]);
+  // The frontend can write the same links in another order. The strict key keeps it: trees store that key per file.
+  const links = (l) => (loose && Array.isArray(l) ? l.map((x) => JSON.stringify(x)).sort() : l ?? null);
+  return JSON.stringify([(workflow?.nodes || []).map(node), links(workflow?.links),
+    (workflow?.definitions?.subgraphs || []).map((g) => [g.id, (g.nodes || []).map(node), links(g.links)])]);
 }
 
 function nodeChanges(before, after) {
@@ -188,7 +190,7 @@ const uniqueName = (tree, base) => {
 };
 
 // A branch is named after what started it: the reason an agent gave, or the point it started from.
-const slug = (text, n = 28) => String(text).normalize("NFKD").toLowerCase().replace(/[^a-z0-9.]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, n).replace(/[-.]+$/, "");
+const slug = (text, n = 28) => String(text).normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9.]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, n).replace(/[-.]+$/, "");
 export const suggestBranchName = (tree, parent, reason) => uniqueName(tree, (reason && slug(reason)) || `from-${slug(parent?.no || "main")}`);
 
 function addBranch(tree, name, extra = {}) {
@@ -202,8 +204,8 @@ function branchFor(tree, parent, hint) {
   const next = tree.nextBranch && tree.branches[tree.nextBranch];
   if (next && next.base === (parent?.id ?? null)) { tree.nextBranch = null; return next.id; }
   if (!parent || tree.main === parent.id) return tree.mainBranch;
-  // `fork`: an agent's change opens its own line unless the canvas is at main's head.
-  if (hint?.fork || tree.versions.some((v) => v.parent === parent.id)) return addBranch(tree, suggestBranchName(tree, parent, hint?.reason)).id;
+  // Work goes on on the line it is on; a point that already has another after it starts a branch.
+  if (tree.versions.some((v) => v.parent === parent.id)) return addBranch(tree, suggestBranchName(tree, parent, hint?.reason)).id;
   return parent.branch;
 }
 
@@ -228,6 +230,7 @@ export function renameBranch(tree, id, name) {
 
 // Start branch: the next point made from `base` goes into a new branch with this name.
 export function startBranch(tree, base, name) {
+  tree.nextBranch = null; pruneBranches(tree);      // one started before and never used gives its name back
   const b = addBranch(tree, name?.trim() || suggestBranchName(tree, base), { base: base.id });
   tree.nextBranch = b.id;
   return b;
@@ -383,9 +386,30 @@ export const label = (v) => (v.name ? `${v.no} ${v.name}` : v.no);
 
 // What a change did, for the colour code: "add", "del" or "chg" (a value, a replaced node or an edited widget).
 export const changeKind = (c) => (c.what === "added" ? "add" : c.what === "removed" ? "del" : "chg");
+export const isLink = (s) => /^\["[\d:]+",\d+\]$/.test(s ?? "");               // a link in a prompt: ["12",0]
+// What a point did in a few words, for the ones nobody named.
+export function describe(v) {
+  if (v.name) return v.name;
+  if (!v.parent) return "First version";
+  const c = v.changes, plain = (s) => { const t = String(s ?? "").replace(/^"|"$/g, ""); return t.length > 24 ? `${t.slice(0, 23)}…` : t; };
+  if (!c.length) return "Same settings";
+  const one = c.find((x) => x.what === "added") || c.find((x) => !x.key) || c.find((x) => !isLink(x.from) && !isLink(x.to)) || c[0];
+  const text = !one.key ? `${{ added: "Added", removed: "Removed" }[one.what] || "Replaced"} ${one.title}`
+    : one.what ? `${one.key} edited`
+    : one.ins ? (one.ins.length ? `${one.key}: + ${plain(one.ins[0])}` : `${one.key}: \u2212 ${plain(one.del[0])}`)
+    : isLink(one.to) ? `${one.key} connected` : isLink(one.from) ? `${one.key} disconnected`
+    : `${one.key} ${plain(one.from)} → ${plain(one.to)}`;
+  return c.length > 1 ? `${text}, +${c.length - 1} more` : text;
+}
+
+// How many nodes came and went, values changed, and inputs were connected or disconnected.
 export function summarizeChanges(changes) {
-  const out = { add: 0, del: 0, chg: 0 };
-  for (const c of changes) out[changeKind(c)]++;
+  const out = { add: 0, del: 0, values: 0, links: 0 };
+  for (const c of changes) {
+    if (c.what === "added" || c.what === "replaced") out.add++;
+    if (c.what === "removed" || c.what === "replaced") out.del++;
+    if (c.key) out[isLink(c.from) || isLink(c.to) ? "links" : "values"]++;
+  }
   return out;
 }
 
@@ -449,7 +473,7 @@ export function addSnapshot(tree, { from, prompt, workflow, name, now = Date.now
 export function addAgent(tree, { from, prompt, workflow, reason, now = Date.now() }) {
   const base = origin(tree, from) || (tree.versions.length ? { version: tree.versions.at(-1), result: null } : null);
   const why = (reason || "").trim();
-  return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name: `Agent${why ? `: ${why.length > 60 ? `${why.slice(0, 59)}…` : why}` : ""}`, extra: { agent: true, reason: why }, hint: { fork: true, reason: why } });
+  return newVersion(tree, base?.version, base?.result, { prompt, workflow, now, name: `Agent${why ? `: ${why.length > 60 ? `${why.slice(0, 59)}…` : why}` : ""}`, extra: { agent: true, reason: why }, hint: { reason: why } });
 }
 
 // A workflow file changed on disk (an agent, another editor, a proposal copy): keep it as a version.
@@ -530,15 +554,6 @@ export function chainBetween(tree, a, b) {
   return up(b, a) || up(a, b);
 }
 
-// Lanes for the panel's drawing: main's line is the first column, each branch still being worked on gets a
-// lane of its own (up to four), and everything else folds into the first column.
-export function lanes(tree) {
-  const open = branchList(tree).filter((b) => b.active).sort((a, b) => a.first.created - b.first.created).map((b) => b.id);
-  const line = lineage(tree);
-  const lane = new Map(tree.versions.map((v) => [v.id, line.has(v.id) || !open.includes(v.branch) ? 0 : Math.min(1 + open.indexOf(v.branch), 4)]));
-  return { lane, count: Math.max(0, ...lane.values()) + 1 };
-}
-
 // Main's versions of trees from before releases: v1.n up to the first promotion, and a new major for each run
 // of points that came in by promotion. Points off main's line (dead ends) are v0.n. Already numbered points stay.
 function versionMain(tree) {
@@ -615,4 +630,185 @@ export function migrateV1(old) {
     byRun.set(run.id, { version, result });
   }
   return { tree: validateTree(tree), thumbs };
+}
+
+/* ---------------- what an agent reads and changes ---------------- */
+
+const MODES = { 2: "mute", 4: "bypass" };
+const linkIn = (graph, id) => (id == null ? null : graph.getLink?.(id) ?? graph.links?.get?.(id) ?? graph.links?.[id] ?? null);
+
+// The nodes of a live graph as plain data. Nodes inside a subgraph follow theirs, with ids such as "5:12".
+export function readGraph(graph, prefix = "") {
+  return (graph._nodes || []).flatMap((n) => {
+    const id = `${prefix}${n.id}`;
+    const widgets = (n.widgets || []).filter((w) => w.name && w.type !== "button" && !w.name.startsWith("$$") && ["string", "number", "boolean"].includes(typeof w.value));
+    const me = {
+      id, type: n.type, title: n.title || n.type, mode: MODES[n.mode] || "active",
+      pos: [Math.round(n.pos[0]), Math.round(n.pos[1])], size: [Math.round(n.size[0]), Math.round(n.size[1])],
+      widgets: Object.fromEntries(widgets.map((w) => [w.name, w.value])),
+      inputs: (n.inputs || []).map((i) => {
+        const l = linkIn(graph, i.link), src = l && graph.getNodeById(l.origin_id);
+        // No source node: the link comes from the input of the subgraph this node is in.
+        return { name: i.name, type: String(i.type), from: l ? { node: src ? `${prefix}${src.id}` : "input", output: src ? src.outputs?.[l.origin_slot]?.name ?? "" : graph.inputs?.[l.origin_slot]?.name ?? "" } : null };
+      }),
+      outputs: (n.outputs || []).map((o) => ({ name: o.name, type: String(o.type) })),
+    };
+    return [me, ...(n.subgraph ? readGraph(n.subgraph, `${id}:`) : [])];
+  });
+}
+
+// A short mark of what readGraph returned: it changes when nodes, titles, positions, modes, values or links change.
+// Left out: sizes (Nodes 2.0 measures them on its own), seeds (they move on with each run) and the drawing order.
+export function canvasMark(nodes) {
+  const text = JSON.stringify([...nodes].sort((a, b) => (a.id < b.id ? -1 : 1)).map((n) => [n.id, n.type, n.title, n.mode, n.pos,
+    Object.entries(n.widgets).filter(([k]) => !SEED_KEYS.test(k)), n.inputs.filter((i) => i.from).map((i) => [i.name, i.from.node, i.from.output])]));
+  let a = 0xdeadbeef, b = 0x41c6ce57;    // cyrb53
+  for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+
+// What changed between two readings, one entry per node, in words a person can follow.
+export function canvasDiff(before, after) {
+  const A = new Map(before.map((n) => [n.id, n])), B = new Map(after.map((n) => [n.id, n])), out = [];
+  const twice = new Set(), titles = new Set();
+  for (const n of new Map([...A, ...B]).values()) (titles.has(n.title) ? twice : titles).add(n.title);
+  const source = (from, nodes) => (!from ? "" : from.node === "input" ? `subgraph input ${from.output}` : nodes.get(from.node)?.title || from.node);
+  for (const n of after) {
+    const old = A.get(n.id)?.type === n.type ? A.get(n.id) : undefined, rows = [];   // an id taken by another type is another node
+    if (old && old.title !== n.title) rows.push({ what: "title", key: "Title", from: old.title, to: n.title });
+    if ((old?.mode ?? "active") !== n.mode) rows.push({ what: "mode", key: "Mode", from: old?.mode ?? "active", to: n.mode });
+    for (const [key, to] of Object.entries(n.widgets)) {
+      const from = old?.widgets[key];
+      if (from !== to) rows.push({ what: "value", key, from: from === undefined ? null : String(from), to: String(to) });
+    }
+    const was = new Map((old?.inputs || []).map((i) => [i.name, i.from]));
+    for (const key of new Set([...was.keys(), ...n.inputs.map((i) => i.name)])) {
+      const x = was.get(key) || null, y = n.inputs.find((i) => i.name === key)?.from || null;
+      if (x?.node === y?.node && x?.output === y?.output) continue;
+      const output = x && x.node === y?.node;                             // same node, another of its outputs: say which
+      const a = source(x, A) + (output ? ` (${x.output})` : ""), b = source(y, B) + (output ? ` (${y.output})` : "");
+      rows.push({ what: "link", key, from: old ? a : null, to: b });
+    }
+    if (!old || rows.length) out.push({ what: old ? "changed" : "added", id: n.id, title: n.title, was: old?.title, type: n.type, twice: twice.has(n.title), rows });
+  }
+  for (const n of before) if (B.get(n.id)?.type !== n.type) out.push({ what: "removed", id: n.id, title: n.title, type: n.type, twice: twice.has(n.title), rows: [] });
+  return out;
+}
+
+// The free position closest to `want` for a box of `size`. Boxes are [x, y, width, height], title bar included.
+export function freeSpot(want, size, taken, gap = 30) {
+  const [w, h] = size;
+  const free = ([x, y]) => taken.every((r) => x + w + gap <= r[0] || r[0] + r[2] + gap <= x || y + h + gap <= r[1] || r[1] + r[3] + gap <= y);
+  // Touching is fine for the position that was asked for; only real overlaps move it.
+  if (taken.every((r) => x0(want, w, r) || y0(want, h, r))) return want;
+  const spots = taken.flatMap((r) => [[want[0], r[1] + r[3] + gap], [want[0], r[1] - h - gap], [r[0] + r[2] + gap, want[1]], [r[0] - w - gap, want[1]]]).filter(free);
+  const far = (p) => Math.hypot(p[0] - want[0], p[1] - want[1]);
+  return spots.reduce((best, p) => (far(p) < far(best) ? p : best));   // never empty: below the lowest box is always free
+}
+const x0 = (p, w, r) => p[0] + w <= r[0] || r[0] + r[2] <= p[0];
+const y0 = (p, h, r) => p[1] + h <= r[1] || r[1] + r[3] <= p[1];
+
+// Which existing node a new one belongs next to: the closest through the connections asked for, and how many
+// columns to its right (feeds from it) or left (feeds into it) it goes.
+export function anchorOf(ref, changes, find) {
+  const links = changes.filter((c) => c.connect).map((c) => c.connect), seen = new Set([String(ref)]), queue = [[ref, 0]];
+  while (queue.length) {
+    const [cur, steps] = queue.shift();
+    for (const { from, to } of links) {
+      const next = String(from) === String(cur) ? [to, steps - 1] : String(to) === String(cur) ? [from, steps + 1] : null;
+      if (!next || seen.has(String(next[0]))) continue;
+      seen.add(String(next[0]));
+      const node = find(next[0]);
+      if (node) return { node, steps: next[1] };
+      queue.push(next);
+    }
+  }
+  return null;
+}
+
+/* ---------------- the history panel ---------------- */
+
+// The rows of the panel, top to bottom: the branch the canvas is on, then the ones it came from down to main. Any
+// other branch is one row above the point it left from (time goes up), and the points a merge brought in are one row on main's
+// line; both open in place (`open` holds their keys). Returns also what to draw: the straight `lines` and the
+// `groups` that leave them, as row numbers, and `where`, the keys to open to see a version.
+export function historyRows(tree, hereId, open = new Set(), shown = 20) {
+  const at = new Map(tree.versions.map((v, i) => [v.id, i])), line = lineage(tree), main = tree.mainBranch;
+  const here = findVersion(tree, hereId), next = tree.nextBranch && tree.branches[tree.nextBranch];
+  const started = next && here && next.base === here.id ? next : null;                       // a branch with no points yet
+  const keyOf = (v) => (v.branch === main && !line.has(v.id) ? "old" : v.branch);            // "old": main points off its line
+  const points = new Map(), kids = new Map(), where = new Map(), rows = [], lines = [], groups = [];
+  for (const v of [...tree.versions].sort((a, b) => b.created - a.created || at.get(b.id) - at.get(a.id))) (points.get(keyOf(v)) || points.set(keyOf(v), []).get(keyOf(v))).push(v);
+  const nameOf = (k) => (k === "old" ? "main (set aside)" : tree.branches[k].name);
+  // What a line is, not which: 0 main and what was merged into it, 1 the experiment the canvas is on, 2 a branch that was left.
+  const tone = (k) => (k === main ? 0 : path.includes(k) ? 1 : 2);
+
+  const path = [...new Set([...(here ? ancestors(tree, here.id) : [])].map((id) => keyOf(findVersion(tree, id))))];
+  if (!path.includes(main) && points.has(main)) path.push(main);
+  for (const [k, pts] of points) {
+    if (path.includes(k)) continue;
+    const from = pts.at(-1).parent;
+    if (from) (kids.get(from) || kids.set(from, []).get(from)).push(k); else path.push(k);
+  }
+
+  // A run of points beside the line: a branch that was left, or what a merge brought in. There are only two lanes, so
+  // what left one of these points goes above the run, not further to the side. Quiet: it is inside a closed run, so
+  // only note where its points are. Returns how many branches it holds.
+  const group = (row, pts, keys, quiet, parent) => {
+    const bare = pts.length === 1, ks = bare ? keys : [...keys, row.key], isOpen = bare || open.has(row.key);   // one point takes the room of the row that would hide it
+    let inside = 0;
+    for (const v of pts) for (const k of kids.get(v.id) || []) inside += 1 + group(branch(k, v), points.get(k), ks, quiet || !isOpen);
+    for (const v of pts) where.set(v.id, ks);
+    if (quiet) return inside;
+    const from = rows.length;
+    if (!bare) rows.push({ t: "fold", lane: 1, count: pts.length, open: isOpen, inside, ...row });
+    if (isOpen) for (const v of pts) rows.push({ t: "point", v, lane: 1, tone: row.tone, ...(bare && row.kind === "branch" ? { only: row } : null) });
+    groups.push({ kind: row.kind, tone: row.tone, parent, from, to: rows.length - 1 });
+    return inside;
+  };
+  const branch = (k, from) => ({ key: `b:${k}`, kind: "branch", branch: k, name: nameOf(k), tone: tone(k), state: tree.branches[k]?.state, from });
+  const point = (v, k, keys, quiet, extra) => {
+    where.set(v.id, keys);
+    for (const b of kids.get(v.id) || []) group(branch(b), points.get(b), keys, quiet, v.id);
+    return quiet ? -1 : rows.push({ t: "point", v, lane: 0, tone: tone(k), ...extra }) - 1;
+  };
+  // The branch a main point came in with, when it was merged: "test 3" is point 3 of test.
+  const merged = (v) => { const m = /^(.+) \d+$/.exec(v.was || ""); return m && `${v.major}:${m[1]}`; };
+
+  if (started) rows.push({ t: "head", key: started.id, name: started.name, tone: 1, count: 0, here: true, empty: true }, { t: "empty", tone: 1 }, { t: "from", v: here });
+  path.forEach((k, n) => {
+    const pts = points.get(k), isMain = k === main, tip = isMain ? null : ancestors(tree, pts[0].id);
+    rows.push({ t: "head", key: k, name: nameOf(k), tone: tone(k), count: pts.length, isMain, here: !started && n === 0 && !!here,
+      ahead: isMain ? 0 : pts.length, behind: isMain ? 0 : [...line].filter((id) => !tip.has(id)).length });
+    const cut = isMain && pts.length > shown + 3 ? shown : pts.length, l = { tone: tone(k), from: -1, to: -1 };
+    const add = (i) => { if (i < 0) return; if (l.from < 0) l.from = i; l.to = i; };
+    let day = "";
+    const run = (list, keys, quiet) => {
+      for (let i = 0; i < list.length;) {
+        const v = list[i], m = isMain && merged(v);
+        let j = i + 1;
+        while (m && j < list.length && merged(list[j]) === m) j++;
+        const d = new Date(v.created).toDateString();
+        if (isMain && d !== day && !quiet) { day = d; rows.push({ t: "day", at: v.created }); }
+        const tip = point(v, k, keys, quiet, m && j === i + 1 ? { from: m.slice(m.indexOf(":") + 1) } : null);
+        add(tip);
+        if (j > i + 1) { const name = m.slice(m.indexOf(":") + 1); group({ key: `m:${list[j - 1].id}`, kind: "merged", name, tone: 0 }, list.slice(i + 1, j), keys, quiet, v.id); }
+        i = j;
+      }
+    };
+    run(pts.slice(0, cut), [], false);
+    if (cut < pts.length) {
+      const isOpen = open.has("older");
+      add(rows.push({ t: "fold", key: "older", kind: "older", lane: 0, tone: tone(k), count: pts.length - cut, open: isOpen, inside: 0 }) - 1);
+      run(pts.slice(cut), ["older"], !isOpen);
+    }
+    lines.push(l);
+    const from = findVersion(tree, pts.at(-1).parent);
+    if (from && n < path.length - 1) rows.push({ t: "from", v: from });
+  });
+  const rowOf = new Map(rows.map((r, i) => [r.t === "point" && r.v.id, i]));
+  for (const g of groups) g.parent = rowOf.get(g.parent);              // from the version it leaves to its row
+  return { rows, lines, groups, where };
 }

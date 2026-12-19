@@ -1,10 +1,13 @@
-"""Channel for a local agent to change the workflow that is open in ComfyUI.
+"""Channel for a local agent to read and change the workflow that is open in ComfyUI.
 
-POST /nkd-branches/agent  {"workflow": "Name.json", "reason": "why", "changes": [...]}
+GET  /nkd-branches/canvas?workflow=Name.json   what is on the canvas right now, and `canvas`, a mark of that state
+POST /nkd-branches/agent  {"workflow": "Name.json", "reason": "why", "canvas": "mark", "changes": [...]}
   changes: {"node": 12, "widget": "text", "value": "..."}  or  {"node": "5:12", "mode": "active|mute|bypass"}
+           {"node": 12, "title": "..."}
            {"add": "LoadImage", "ref": "ref1", "widgets": {...}, "near": 12}  {"connect": {"from": "ref1", "output": "IMAGE", "to": 12, "input": "image"}}
            {"disconnect": {"to": 12, "input": "image"}}  {"remove": 12}
-The open page applies them (Branches keeps a version of the change) and answers; this call returns that answer,
+The open page applies all of them or none (Branches keeps a version of the change) and answers. With `canvas`, the
+request is refused as "stale" if the canvas changed since it was read. This call returns the page's answer,
 or {"status": "pending"} if the page is still waiting for the user. GET /nkd-branches/agent/<id> reads it later.
 """
 import asyncio
@@ -81,6 +84,8 @@ def check_change(c):
         return "Each change needs a node id such as 12 or \"5:12\"."
     if "mode" in c:
         return None if set(c) == {"node", "mode"} and c["mode"] in MODES else "A mode change is {node, mode} with mode active, mute or bypass."
+    if "title" in c:
+        return None if set(c) == {"node", "title"} and text(c["title"]) else "A title change is {node, title} with the title as text."
     if set(c) != {"node", "widget", "value"} or not text(c["widget"]) or not scalar(c["value"]):
         return "A value change is {node, widget, value} with a text, a number or true/false."
     return None
@@ -88,12 +93,14 @@ def check_change(c):
 
 def check(body):
     """Return a message if the request is not acceptable, else None."""
-    if not isinstance(body, dict) or set(body) - {"workflow", "reason", "changes"}:
-        return "Send {workflow, reason, changes}."
+    if not isinstance(body, dict) or set(body) - {"workflow", "reason", "canvas", "changes"}:
+        return "Send {workflow, reason, canvas?, changes}."
     if not text(body.get("workflow"), 300):
         return "workflow must be the name of the workflow file."
     if not isinstance(body.get("reason", ""), str) or len(body.get("reason", "")) > 500:
         return "reason must be text of at most 500 characters."
+    if "canvas" in body and not text(body["canvas"], 40):
+        return "canvas must be the mark that GET /nkd-branches/canvas returned."
     changes = body.get("changes")
     if not isinstance(changes, list) or not 0 < len(changes) <= MAX_CHANGES:
         return f"changes must be a list of 1 to {MAX_CHANGES} items."
@@ -110,18 +117,8 @@ def remember(rid, answer):
         answers.popitem(last=False)
 
 
-routes = PromptServer.instance.routes
-
-
-@routes.post("/nkd-branches/agent")
-async def agent_request(request):
-    try:
-        body = await request.json()
-    except ValueError:
-        return web.json_response({"error": "The body must be JSON."}, status=400)
-    problem = check(body)
-    if problem:
-        return web.json_response({"error": problem}, status=400)
+async def ask_page(request, body):
+    """Send a request to the open page and wait for its answer, up to ?wait= seconds."""
     if not PromptServer.instance.sockets:
         return web.json_response({"status": "no_page", "message": "ComfyUI is not open in a browser."})
     rid = uuid.uuid4().hex[:12]
@@ -141,6 +138,26 @@ async def agent_request(request):
     return web.json_response({"id": rid, **answer})
 
 
+routes = PromptServer.instance.routes
+
+
+@routes.get("/nkd-branches/canvas")
+async def read_canvas(request):
+    return await ask_page(request, {"read": True, "workflow": request.query.get("workflow", "")[:300]})
+
+
+@routes.post("/nkd-branches/agent")
+async def agent_request(request):
+    try:
+        body = await request.json()
+    except ValueError:
+        return web.json_response({"error": "The body must be JSON."}, status=400)
+    problem = check(body)
+    if problem:
+        return web.json_response({"error": problem}, status=400)
+    return await ask_page(request, body)
+
+
 @routes.get("/nkd-branches/agent/{id}")
 async def agent_answer(request):
     rid = request.match_info["id"]
@@ -158,7 +175,8 @@ async def agent_result(request):
         return web.json_response({"error": "The body must be JSON."}, status=400)
     if rid not in waiting or not isinstance(answer, dict):
         return web.json_response({"error": "Unknown request."}, status=404)
-    remember(rid, answer)
+    if "nodes" not in answer:   # a canvas reading is for now, not for later
+        remember(rid, answer)
     future = waiting.pop(rid)
     if not future.done():
         future.set_result(answer)
