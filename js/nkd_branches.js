@@ -4,7 +4,7 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { readGraph, canvasMark, canvasDiff, freeSpot, anchorOf, suggestBranchName, addAgent, splitTree, workflowGroups, addExternal, addSnapshot, isRecorded, chainBetween, changeKind, differences, findResult, findVersion, label, historyRows, describe, isLink, startBranch, renameBranch, promote, forkTree, lineage, ancestors, mergeVersions, migrateV1, newTree, noteStructure, origin, placeRun, promptOf, shapeOf, summarizeChanges, uid, validateTree, wordDiff, workflowKey, workflowOf } from "./lib/core.js";
 
-const REV = "0.17.0";
+const REV = "0.17.1";
 const DIR = "nkd-branches";
 const MARK = "nkd_branches";
 const SET_MODE = "NKD.Branches.Mode";
@@ -90,12 +90,20 @@ function pi(name, fill = false) {
 
 const store = (path, body) => api.storeUserData(path, body, { overwrite: true, stringify: false, throwOnError: true });
 
+// A saved file, or null if there is none. Any other answer is an error: taking it for "nothing saved" would write over what is there.
+async function readSavedFile(path) {
+  const res = await api.getUserData(path);
+  if (res.ok) return await res.json();
+  if (res.status === 404) return null;
+  throw Error(`ComfyUI could not read ${path} (${res.status}).`);
+}
+
 async function loadTree(id) {
   if (trees.has(id)) return trees.get(id);
   if (!/^[\da-f-]{36}$/i.test(id)) return null;
-  const res = await api.getUserData(`${DIR}/${id}.json`);
-  if (!res.ok) return null;
-  const tree = validateTree(await res.json());
+  const saved = await readSavedFile(`${DIR}/${id}.json`);
+  if (!saved) return null;
+  const tree = validateTree(saved);
   trees.set(id, tree);
   void reconcile(tree).catch(fail);
   return tree;
@@ -116,13 +124,13 @@ function flush() {
     const index = await readIndex();
     for (const t of batch) index[t.id] = { name: t.name, updated: t.updated || t.created, versions: t.versions.length, results: t.versions.reduce((n, v) => n + v.results.length, 0), paths: t.links?.paths || [], ids: t.links?.ids || [] };
     await store(`${DIR}/index.json`, JSON.stringify(index));
-  }).catch((e) => fail(Error(`Could not save the tree: ${e.message}. Use Export to keep a copy.`)));
+  }).catch((e) => {
+    for (const t of batch) dirty.add(t);          // goes with the next save
+    fail(Error(`Could not save the tree: ${e.message} Use Export to keep a copy.`));
+  });
   return flushing;
 }
-async function readIndex() {
-  const res = await api.getUserData(`${DIR}/index.json`);
-  return res.ok ? await res.json() : {};
-}
+const readIndex = async () => (await readSavedFile(`${DIR}/index.json`)) ?? {};
 
 async function writeThumb(path, blob) { await store(path, blob); }
 
@@ -178,8 +186,15 @@ async function syncActive() {
   const graph = app.rootGraph, tab = activeWorkflow(), mark = markerOf(graph), run = ++syncs;
   state = { loading: !!mark?.tree && !trees.has(mark.tree), error: "" };
   if (state.loading) render();
+  const stop = (e) => {                // shown in the panel, and tried again in a while
+    if (run !== syncs) return;
+    state = { loading: false, error: e.message || String(e) }; current = null;
+    const tried = seen = signature(tab, graph);
+    setTimeout(() => { if (seen === tried && state.error) seen = ""; }, 5000);
+    render(); throw e;
+  };
   let tree = null;
-  try { tree = mark?.tree ? await loadTree(mark.tree) : null; } catch (e) { if (run !== syncs) return; state = { loading: false, error: e.message || String(e) }; current = null; render(); throw e; }
+  try { tree = mark?.tree ? await loadTree(mark.tree) : null; } catch (e) { return stop(e); }
   if (run !== syncs) return;
   state.loading = false;
   // The id of the workflow file may differ from the graph's own id until the tab is settled: try both.
@@ -189,7 +204,7 @@ async function syncActive() {
     if (graph) (graph.extra ||= {})[MARK] = { tree: tree.id };
   }
   if (!tree) {
-    tree = await findLinked(tab, graph?.id);
+    try { tree = await findLinked(tab, graph?.id); } catch (e) { return stop(e); }
     // Marker in memory only: opening a workflow must not mark it as modified.
     if (tree && graph) (graph.extra ||= {})[MARK] = { tree: tree.id };
   }
@@ -204,7 +219,7 @@ async function syncActive() {
 
 async function record(data, promptId, workflowTab) {
   const mark = data.workflow?.extra?.[MARK];
-  let tree = mark?.tree ? await loadTree(mark.tree) : null;
+  let tree = (mark?.tree && await loadTree(mark.tree)) || await findLinked(workflowTab, data.workflow.id);
   if (!tree) {
     const name = (workflowTab?.filename || "Untitled").replace(/\.json$/i, "");
     tree = newTree(name);
@@ -1590,6 +1605,7 @@ const stale = (why) => ({ status: "stale", canvas: canvasMark(nodesOnCanvas()), 
 async function handleAgent(d) {
   const { tab, no } = agentTab(d);
   if (no) return no;
+  if (state.error) return { status: "error", message: `The history of this workflow could not be opened, so nothing was changed. ${state.error}` };
   const mark = canvasMark(nodesOnCanvas());
   if (d.canvas && d.canvas !== mark) return stale("The canvas has changed since you read it.");
   const { problems, diff } = await rehearse(d.changes);
@@ -1760,9 +1776,11 @@ app.registerExtension({
     setInterval(() => { if (current && root?.isConnected) render(); }, 60000); // relative times
     api.addEventListener("nkd_branches.agent", (e) => void onAgent(e.detail).catch(fail));
     setInterval(() => watchShape().catch(fail), 1500);
-    setInterval(() => { if (!muteSync && signature() !== seen) void syncActive().catch(fail); }, 400);
+    let told = "";                     // a failure that repeats is announced once
+    const follow = () => syncActive().then(() => { told = ""; }, (e) => { if (told !== e.message) fail(e); told = e.message; });
+    setInterval(() => { if (!muteSync && signature() !== seen) void follow(); }, 400);
     setInterval(() => watchFiles().catch((e) => console.warn("[NKD Branches]", e)), 5000);
-    await syncActive();
+    await follow();
     resetShape();
   },
   afterConfigureGraph() {
